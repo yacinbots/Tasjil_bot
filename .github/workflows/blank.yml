@@ -87,7 +87,6 @@ jobs:
           python3 -c "
           import boto3, os
           from botocore.client import Config
-
           s3 = boto3.client(
               's3',
               endpoint_url          = os.environ['CF_R2_ENDPOINT'],
@@ -96,18 +95,15 @@ jobs:
               config                = Config(signature_version='s3v4'),
               region_name           = 'auto'
           )
-
           bucket = os.environ['CF_R2_BUCKET']
           dest   = os.path.expanduser('~')
           print(f'Downloading from R2 bucket: {bucket}')
-
           pages = s3.get_paginator('list_objects_v2').paginate(Bucket=bucket)
           count = 0
           for page in pages:
               for obj in page.get('Contents', []):
                   key = obj['Key']
                   if key.endswith('/') or obj['Size'] == 0:
-                      print(f'  skip: {key}')
                       continue
                   local = os.path.join(dest, os.path.basename(key))
                   s3.download_file(bucket, key, local)
@@ -126,197 +122,195 @@ jobs:
 
       - name: Write Telegram Bot
         run: |
-          python3 -c "
-          import os
+          # كتابة الملف سطراً سطراً بدون heredoc أو string معقد
+          python3 - <<'PYEOF'
+import os
 
-          script = '''
-          import os, asyncio, subprocess, time, psutil
-          from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-          from telegram.ext import (
-              Application, CommandHandler, MessageHandler,
-              CallbackQueryHandler, ContextTypes, filters
-          )
+lines = [
+    "import os, asyncio, subprocess, time, psutil",
+    "from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup",
+    "from telegram.ext import (",
+    "    Application, CommandHandler, MessageHandler,",
+    "    CallbackQueryHandler, ContextTypes, filters",
+    ")",
+    "",
+    "TOKEN         = os.environ['TG_BOT_TOKEN']",
+    "ADMIN_ID      = int(os.environ['TG_ADMIN_ID'])",
+    "SESSION_HOURS = int(os.environ.get('SESSION_HOURS', '6'))",
+    "START_TS      = time.time()",
+    "",
+    "def admin_only(func):",
+    "    async def wrapper(update, ctx):",
+    "        uid = update.effective_user.id if update.effective_user else 0",
+    "        if uid != ADMIN_ID:",
+    "            await update.effective_message.reply_text('غير مصرح')",
+    "            return",
+    "        return await func(update, ctx)",
+    "    return wrapper",
+    "",
+    "def run_cmd(cmd):",
+    "    try:",
+    "        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)",
+    "        out = (r.stdout + r.stderr).strip()",
+    "        return out[:3800] if out else '(لا يوجد output)'",
+    "    except subprocess.TimeoutExpired:",
+    "        return 'Timeout 15s'",
+    "    except Exception as e:",
+    "        return f'خطا: {e}'",
+    "",
+    "def svc(name):",
+    "    r = subprocess.run(['systemctl','is-active',name], capture_output=True, text=True)",
+    "    return '🟢' if r.stdout.strip()=='active' else '🔴'",
+    "",
+    "def fb_status():",
+    "    cmd = 'curl -s -o /dev/null -w \"%{http_code}\" http://localhost:8080/bot_djezzy.php'",
+    "    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)",
+    "    return '🟢 يعمل' if r.stdout.strip() in ('200','405') else f'🔴 HTTP {r.stdout.strip()}'",
+    "",
+    "def remaining():",
+    "    r = max(0, SESSION_HOURS*3600 - (time.time()-START_TS))",
+    "    h,m = divmod(int(r),3600); m,s = divmod(m,60)",
+    "    return f'{h}h {m}m {s}s'",
+    "",
+    "def server_info():",
+    "    cpu  = psutil.cpu_percent(interval=1)",
+    "    mem  = psutil.virtual_memory()",
+    "    disk = psutil.disk_usage('/')",
+    "    php  = os.environ.get('PHP_VER','?')",
+    "    return (",
+    "        f'معلومات السيرفر\\n'",
+    "        f'CPU: {cpu}%\\n'",
+    "        f'RAM: {mem.used/1e9:.1f} / {mem.total/1e9:.1f} GB ({mem.percent}%)\\n'",
+    "        f'Disk: {disk.used/1e9:.1f} / {disk.total/1e9:.1f} GB\\n'",
+    "        f'Remaining: {remaining()}\\n'",
+    "        f'nginx: {svc(\"nginx\")}\\n'",
+    "        f'php{php}-fpm: {svc(f\"php{php}-fpm\")}\\n'",
+    "        f'FB Bot: {fb_status()}\\n'",
+    "        f'TG Bot: 🟢\\n'",
+    "    )",
+    "",
+    "MAIN_KB = InlineKeyboardMarkup([",
+    "    [InlineKeyboardButton('الحالة',    callback_data='status'),",
+    "     InlineKeyboardButton('الملفات',  callback_data='files')],",
+    "    [InlineKeyboardButton('العمليات', callback_data='procs'),",
+    "     InlineKeyboardButton('Logs',      callback_data='logs')],",
+    "    [InlineKeyboardButton('اعد تشغيل',callback_data='restart_fb'),",
+    "     InlineKeyboardButton('Shell',     callback_data='shell')],",
+    "    [InlineKeyboardButton('الوقت',     callback_data='time')],",
+    "])",
+    "",
+    "@admin_only",
+    "async def cmd_start(u, ctx):",
+    "    await u.message.reply_text('Sentinel VPS Admin', reply_markup=MAIN_KB)",
+    "",
+    "@admin_only",
+    "async def cmd_status(u, ctx):",
+    "    await u.message.reply_text(server_info())",
+    "",
+    "@admin_only",
+    "async def cmd_files(u, ctx):",
+    "    path = ' '.join(ctx.args) if ctx.args else '~'",
+    "    await u.message.reply_text(run_cmd(f'ls -lh {path}'))",
+    "",
+    "@admin_only",
+    "async def cmd_get(u, ctx):",
+    "    if not ctx.args:",
+    "        await u.message.reply_text('استخدام: /get <مسار>'); return",
+    "    path = os.path.expanduser(ctx.args[0])",
+    "    if not os.path.exists(path):",
+    "        await u.message.reply_text(f'غير موجود: {path}'); return",
+    "    if os.path.getsize(path) > 50*1024*1024:",
+    "        await u.message.reply_text('الملف اكبر من 50MB'); return",
+    "    with open(path,'rb') as f:",
+    "        await u.message.reply_document(f, filename=os.path.basename(path))",
+    "",
+    "@admin_only",
+    "async def cmd_run(u, ctx):",
+    "    if not ctx.args:",
+    "        await u.message.reply_text('استخدام: /run <امر>'); return",
+    "    await u.message.reply_text(run_cmd(' '.join(ctx.args)))",
+    "",
+    "@admin_only",
+    "async def cmd_logs(u, ctx):",
+    "    logs = {",
+    "        'tunnel':  os.path.expanduser('~/tunnel.log'),",
+    "        'startup': os.path.expanduser('~/bot_startup.log'),",
+    "        'tg':      os.path.expanduser('~/tg_admin.log'),",
+    "        'nginx':   '/var/log/nginx/error.log',",
+    "    }",
+    "    name = ctx.args[0] if ctx.args else 'nginx'",
+    "    path = logs.get(name, logs['nginx'])",
+    "    await u.message.reply_text(run_cmd(f'tail -40 {path}'))",
+    "",
+    "@admin_only",
+    "async def cmd_restart_fb(u, ctx):",
+    "    php = os.environ.get('PHP_VER','8.3')",
+    "    await u.message.reply_text('جاري اعادة التشغيل...')",
+    "    out = run_cmd(f'sudo systemctl restart nginx php{php}-fpm')",
+    "    await u.message.reply_text(out)",
+    "",
+    "@admin_only",
+    "async def handle_file(u, ctx):",
+    "    doc  = u.message.document",
+    "    dest = os.path.expanduser(f'~/{doc.file_name}')",
+    "    f    = await doc.get_file()",
+    "    await f.download_to_drive(dest)",
+    "    await u.message.reply_text(f'تم رفع {doc.file_name}')",
+    "",
+    "@admin_only",
+    "async def handle_callback(u, ctx):",
+    "    q = u.callback_query; await q.answer()",
+    "    d = q.data",
+    "    if d == 'status':",
+    "        await q.message.reply_text(server_info())",
+    "    elif d == 'files':",
+    "        await q.message.reply_text(run_cmd('ls -lh ~'))",
+    "    elif d == 'procs':",
+    "        await q.message.reply_text(run_cmd('ps aux --sort=-%mem | head -15'))",
+    "    elif d == 'logs':",
+    "        await q.message.reply_text(run_cmd('tail -30 /var/log/nginx/error.log'))",
+    "    elif d == 'restart_fb':",
+    "        php = os.environ.get('PHP_VER','8.3')",
+    "        await q.message.reply_text(run_cmd(f'sudo systemctl restart nginx php{php}-fpm'))",
+    "    elif d == 'shell':",
+    "        await q.message.reply_text('ارسل: /run <امر>')",
+    "    elif d == 'time':",
+    "        total = SESSION_HOURS*3600",
+    "        pct   = min(100, int((time.time()-START_TS)/total*100))",
+    "        bar   = 'X'*(pct//10) + '.'*(10-pct//10)",
+    "        await q.message.reply_text(f'{bar} {pct}% - متبقي: {remaining()}')",
+    "",
+    "async def expiry_check(ctx):",
+    "    remain = SESSION_HOURS*3600 - (time.time()-START_TS)",
+    "    if 840 <= remain <= 960:",
+    "        await ctx.bot.send_message(ADMIN_ID, f'تحذير: الجلسة تنتهي خلال 15 دقيقة - {remaining()}')",
+    "    elif remain <= 60:",
+    "        await ctx.bot.send_message(ADMIN_ID, 'الجلسة على وشك الانتهاء!')",
+    "",
+    "async def main():",
+    "    app = Application.builder().token(TOKEN).build()",
+    "    for cmd, fn in [",
+    "        ('start',cmd_start),('status',cmd_status),('files',cmd_files),",
+    "        ('get',cmd_get),('run',cmd_run),('logs',cmd_logs),",
+    "        ('restart_fb',cmd_restart_fb),",
+    "    ]:",
+    "        app.add_handler(CommandHandler(cmd, fn))",
+    "    app.add_handler(CallbackQueryHandler(handle_callback))",
+    "    app.add_handler(MessageHandler(filters.Document.ALL, handle_file))",
+    "    app.job_queue.run_repeating(expiry_check, interval=60, first=60)",
+    "    await app.bot.send_message(ADMIN_ID, f'Sentinel VPS جاهز\\n{server_info()}\\nاكتب /start')",
+    "    await app.run_polling(drop_pending_updates=True)",
+    "",
+    "if __name__ == '__main__':",
+    "    asyncio.run(main())",
+]
 
-          TOKEN         = os.environ[\"TG_BOT_TOKEN\"]
-          ADMIN_ID      = int(os.environ[\"TG_ADMIN_ID\"])
-          SESSION_HOURS = int(os.environ.get(\"SESSION_HOURS\", \"6\"))
-          START_TS      = time.time()
-
-          def admin_only(func):
-              async def wrapper(update, ctx):
-                  uid = update.effective_user.id if update.effective_user else 0
-                  if uid != ADMIN_ID:
-                      await update.effective_message.reply_text(\"غير مصرح\")
-                      return
-                  return await func(update, ctx)
-              return wrapper
-
-          def run_cmd(cmd):
-              try:
-                  r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
-                  out = (r.stdout + r.stderr).strip()
-                  return out[:3800] if out else \"(لا يوجد output)\"
-              except subprocess.TimeoutExpired:
-                  return \"Timeout 15s\"
-              except Exception as e:
-                  return f\"خطا: {e}\"
-
-          def svc(name):
-              r = subprocess.run([\"systemctl\",\"is-active\",name], capture_output=True, text=True)
-              return \"🟢\" if r.stdout.strip()==\"active\" else \"🔴\"
-
-          def fb_status():
-              r = subprocess.run(
-                  \"curl -s -o /dev/null -w \\\"%{http_code}\\\" http://localhost:8080/bot_djezzy.php\",
-                  shell=True, capture_output=True, text=True)
-              return \"🟢 يعمل\" if r.stdout.strip() in (\"200\",\"405\") else f\"🔴 HTTP {r.stdout.strip()}\"
-
-          def remaining():
-              r = max(0, SESSION_HOURS*3600 - (time.time()-START_TS))
-              h,m = divmod(int(r),3600); m,s = divmod(m,60)
-              return f\"{h}h {m}m {s}s\"
-
-          def server_info():
-              cpu  = psutil.cpu_percent(interval=1)
-              mem  = psutil.virtual_memory()
-              disk = psutil.disk_usage(\"/\")
-              php  = os.environ.get(\"PHP_VER\",\"?\")
-              return (
-                  f\"معلومات السيرفر\\n\"
-                  f\"CPU: {cpu}%\\n\"
-                  f\"RAM: {mem.used/1e9:.1f} / {mem.total/1e9:.1f} GB ({mem.percent}%)\\n\"
-                  f\"Disk: {disk.used/1e9:.1f} / {disk.total/1e9:.1f} GB\\n\"
-                  f\"Remaining: {remaining()}\\n\"
-                  f\"nginx: {svc(chr(110)+chr(103)+chr(105)+chr(110)+chr(120))}\\n\"
-                  f\"php{php}-fpm: {svc(f\\\"php{php}-fpm\\\")}\\n\"
-                  f\"FB Bot: {fb_status()}\\n\"
-                  f\"TG Bot: 🟢\\n\"
-              )
-
-          MAIN_KB = InlineKeyboardMarkup([
-              [InlineKeyboardButton(\"الحالة\",    callback_data=\"status\"),
-               InlineKeyboardButton(\"الملفات\",  callback_data=\"files\")],
-              [InlineKeyboardButton(\"العمليات\", callback_data=\"procs\"),
-               InlineKeyboardButton(\"Logs\",      callback_data=\"logs\")],
-              [InlineKeyboardButton(\"اعد تشغيل\",callback_data=\"restart_fb\"),
-               InlineKeyboardButton(\"Shell\",     callback_data=\"shell\")],
-              [InlineKeyboardButton(\"الوقت\",     callback_data=\"time\")],
-          ])
-
-          @admin_only
-          async def cmd_start(u, ctx):
-              await u.message.reply_text(\"Sentinel VPS Admin\", reply_markup=MAIN_KB)
-
-          @admin_only
-          async def cmd_status(u, ctx):
-              await u.message.reply_text(server_info())
-
-          @admin_only
-          async def cmd_files(u, ctx):
-              path = \" \".join(ctx.args) if ctx.args else \"~\"
-              await u.message.reply_text(run_cmd(f\"ls -lh {path}\"))
-
-          @admin_only
-          async def cmd_get(u, ctx):
-              if not ctx.args:
-                  await u.message.reply_text(\"استخدام: /get <مسار>\"); return
-              path = os.path.expanduser(ctx.args[0])
-              if not os.path.exists(path):
-                  await u.message.reply_text(f\"غير موجود: {path}\"); return
-              if os.path.getsize(path) > 50*1024*1024:
-                  await u.message.reply_text(\"الملف اكبر من 50MB\"); return
-              with open(path,\"rb\") as f:
-                  await u.message.reply_document(f, filename=os.path.basename(path))
-
-          @admin_only
-          async def cmd_run(u, ctx):
-              if not ctx.args:
-                  await u.message.reply_text(\"استخدام: /run <امر>\"); return
-              await u.message.reply_text(run_cmd(\" \".join(ctx.args)))
-
-          @admin_only
-          async def cmd_logs(u, ctx):
-              logs = {
-                  \"tunnel\":  os.path.expanduser(\"~/tunnel.log\"),
-                  \"startup\": os.path.expanduser(\"~/bot_startup.log\"),
-                  \"tg\":      os.path.expanduser(\"~/tg_admin.log\"),
-                  \"nginx\":   \"/var/log/nginx/error.log\",
-              }
-              name = ctx.args[0] if ctx.args else \"nginx\"
-              path = logs.get(name, logs[\"nginx\"])
-              await u.message.reply_text(run_cmd(f\"tail -40 {path}\"))
-
-          @admin_only
-          async def cmd_restart_fb(u, ctx):
-              php = os.environ.get(\"PHP_VER\",\"8.3\")
-              await u.message.reply_text(\"جاري اعادة التشغيل...\")
-              out = run_cmd(f\"sudo systemctl restart nginx php{php}-fpm\")
-              await u.message.reply_text(out)
-
-          @admin_only
-          async def handle_file(u, ctx):
-              doc  = u.message.document
-              dest = os.path.expanduser(f\"~/{doc.file_name}\")
-              f    = await doc.get_file()
-              await f.download_to_drive(dest)
-              await u.message.reply_text(f\"تم رفع {doc.file_name}\")
-
-          @admin_only
-          async def handle_callback(u, ctx):
-              q = u.callback_query; await q.answer()
-              d = q.data
-              if d == \"status\":
-                  await q.message.reply_text(server_info())
-              elif d == \"files\":
-                  await q.message.reply_text(run_cmd(\"ls -lh ~\"))
-              elif d == \"procs\":
-                  await q.message.reply_text(run_cmd(\"ps aux --sort=-%mem | head -15\"))
-              elif d == \"logs\":
-                  await q.message.reply_text(run_cmd(\"tail -30 /var/log/nginx/error.log\"))
-              elif d == \"restart_fb\":
-                  php = os.environ.get(\"PHP_VER\",\"8.3\")
-                  await q.message.reply_text(run_cmd(f\"sudo systemctl restart nginx php{php}-fpm\"))
-              elif d == \"shell\":
-                  await q.message.reply_text(\"ارسل: /run <امر>\")
-              elif d == \"time\":
-                  total = SESSION_HOURS*3600
-                  pct   = min(100, int((time.time()-START_TS)/total*100))
-                  bar   = \"X\"*(pct//10) + \".\"*(10-pct//10)
-                  await q.message.reply_text(f\"{bar} {pct}% - متبقي: {remaining()}\")
-
-          async def expiry_check(ctx):
-              remain = SESSION_HOURS*3600 - (time.time()-START_TS)
-              if 840 <= remain <= 960:
-                  await ctx.bot.send_message(ADMIN_ID, f\"تحذير: الجلسة تنتهي خلال 15 دقيقة - {remaining()}\")
-              elif remain <= 60:
-                  await ctx.bot.send_message(ADMIN_ID, \"الجلسة على وشك الانتهاء!\")
-
-          async def main():
-              app = Application.builder().token(TOKEN).build()
-              for cmd, fn in [
-                  (\"start\",cmd_start),(\"status\",cmd_status),(\"files\",cmd_files),
-                  (\"get\",cmd_get),(\"run\",cmd_run),(\"logs\",cmd_logs),
-                  (\"restart_fb\",cmd_restart_fb),
-              ]:
-                  app.add_handler(CommandHandler(cmd, fn))
-              app.add_handler(CallbackQueryHandler(handle_callback))
-              app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
-              app.job_queue.run_repeating(expiry_check, interval=60, first=60)
-              await app.bot.send_message(ADMIN_ID, f\"Sentinel VPS جاهز\n{server_info()}\nاكتب /start\")
-              await app.run_polling(drop_pending_updates=True)
-
-          if __name__ == \"__main__\":
-              asyncio.run(main())
-          '''
-
-          bot_path = os.path.expanduser('~/tg_admin_bot.py')
-          with open(bot_path, 'w', encoding='utf-8') as f:
-              f.write(script)
-          print(f'Written: {bot_path}')
-          print(f'Size: {os.path.getsize(bot_path)} bytes')
-          "
+bot_path = os.path.expanduser('~/tg_admin_bot.py')
+with open(bot_path, 'w', encoding='utf-8') as f:
+    f.write('\n'.join(lines))
+print(f'Written: {bot_path}  ({os.path.getsize(bot_path)} bytes)')
+PYEOF
           ls -lh ~/tg_admin_bot.py
-          head -3 ~/tg_admin_bot.py
 
       - name: Start ngrok Tunnel
         run: |
