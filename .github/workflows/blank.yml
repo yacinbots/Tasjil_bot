@@ -16,162 +16,140 @@ jobs:
     timeout-minutes: 370
 
     steps:
-      - name: System Specs Verification
+      - name: System Specs
         run: |
-          echo "============================================"
-          echo "         SYSTEM SPECIFICATIONS"
-          echo "============================================"
-          echo "OS:      $(lsb_release -d | cut -f2)"
-          echo "Kernel:  $(uname -r)"
-          echo "CPU:     $(nproc) vCPU — $(grep 'model name' /proc/cpuinfo | head -1 | cut -d: -f2 | xargs)"
-          echo "RAM:     $(free -h | awk '/^Mem:/{print $2}') total / $(free -h | awk '/^Mem:/{print $7}') available"
-          echo "DISK:    $(df -h / | awk 'NR==2{print $2}') total / $(df -h / | awk 'NR==2{print $4}') free"
-          echo "ARCH:    $(uname -m)"
-          echo "============================================"
+          echo "========================================"
+          echo "CPU:   $(nproc) vCPU — $(grep 'model name' /proc/cpuinfo | head -1 | cut -d: -f2 | xargs)"
+          echo "RAM:   $(free -h | awk '/^Mem:/{print $2}') total"
+          echo "DISK:  $(df -h / | awk 'NR==2{print $2}') total / $(df -h / | awk 'NR==2{print $4}') free"
+          echo "OS:    $(lsb_release -d | cut -f2)"
+          echo "========================================"
 
-      - name: Install Core Packages
+      - name: Install Packages
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             curl wget git vim nano htop \
-            net-tools iputils-ping dnsutils \
-            python3 python3-pip python3-venv \
-            nodejs npm \
-            build-essential gcc g++ make \
-            openssh-server \
-            tmux screen \
-            jq unzip zip \
-            netcat-openbsd
+            openssh-server tmux screen \
+            net-tools jq python3 python3-pip \
+            build-essential unzip
 
       - name: Configure SSH
         run: |
           sudo mkdir -p /var/run/sshd
-
-          # Set strong password
           echo "root:VPS@Sentinel2024!" | sudo chpasswd
 
-          sudo tee -a /etc/ssh/sshd_config > /dev/null <<EOF
+          sudo tee /etc/ssh/sshd_config.d/vps.conf > /dev/null <<'EOF'
           PermitRootLogin yes
           PasswordAuthentication yes
           PubkeyAuthentication yes
-          X11Forwarding yes
-          PrintMotd yes
           EOF
 
-          # Remove conflicting directives
-          sudo sed -i 's/^#PermitRootLogin.*//' /etc/ssh/sshd_config
-          sudo sed -i 's/^#PasswordAuthentication.*//' /etc/ssh/sshd_config
-          sudo sed -i '/^PasswordAuthentication no/d' /etc/ssh/sshd_config
-
-          sudo service ssh restart
-          sudo service ssh status | grep -E "Active|running"
+          sudo systemctl restart ssh || sudo service ssh restart
+          echo "SSH status: $(sudo service ssh status | grep -o 'active (running)')"
 
       - name: Install ngrok
         run: |
           curl -sSL https://ngrok-agent.s3.amazonaws.com/ngrok.asc \
             | sudo tee /etc/apt/trusted.gpg.d/ngrok.asc >/dev/null
-
           echo "deb https://ngrok-agent.s3.amazonaws.com buster main" \
             | sudo tee /etc/apt/sources.list.d/ngrok.list
-
           sudo apt-get update -qq
           sudo apt-get install -y ngrok
+          ngrok version
 
-          echo "ngrok $(ngrok version)"
-
-      # ✅ المفتاح من GitHub Secrets — مش من input
-      - name: Authenticate ngrok via Secret
+      - name: Authenticate ngrok
         env:
           NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
         run: |
           if [ -z "$NGROK_AUTH_TOKEN" ]; then
-            echo "ERROR: NGROK_AUTH_TOKEN secret is not set!"
-            echo "Go to: Settings → Secrets and variables → Actions → New repository secret"
+            echo "ERROR: NGROK_AUTH_TOKEN secret missing!"
             exit 1
           fi
           ngrok config add-authtoken "$NGROK_AUTH_TOKEN"
-          echo "ngrok authenticated successfully"
 
-      - name: Launch ngrok TCP Tunnel
+      # الفرق الرئيسي — nohup بدل background job عادي
+      - name: Start ngrok + Wait for Tunnel
         run: |
-          ngrok tcp 22 \
-            --log=stdout \
+          # Start ngrok with nohup — أكثر استقراراً من &
+          nohup ngrok tcp 22 \
+            --log=/tmp/ngrok.log \
             --log-format=json \
-            > /tmp/ngrok.log 2>&1 &
+            --log-level=info \
+            > /tmp/ngrok_stdout.log 2>&1 &
 
-          NGROK_PID=$!
-          echo "ngrok PID: $NGROK_PID"
+          echo "ngrok PID: $!"
+          echo $! > /tmp/ngrok.pid
 
-          # Wait for tunnel to be ready
-          echo "Waiting for tunnel..."
-          for i in $(seq 1 15); do
+          # انتظر حتى يصبح API جاهز — 30 محاولة كل ثانيتين
+          echo "Waiting for ngrok API..."
+          READY=false
+          for i in $(seq 1 30); do
             sleep 2
-            STATUS=$(curl -s http://localhost:4040/api/tunnels 2>/dev/null)
-            if echo "$STATUS" | jq -e '.tunnels | length > 0' > /dev/null 2>&1; then
-              echo "Tunnel ready after ${i}x2 seconds"
-              break
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:4040/api/tunnels 2>/dev/null || echo "000")
+            if [ "$HTTP_CODE" = "200" ]; then
+              TUNNEL_COUNT=$(curl -s http://127.0.0.1:4040/api/tunnels | jq '.tunnels | length')
+              if [ "$TUNNEL_COUNT" -gt "0" ]; then
+                echo "Tunnel ready after ${i}x2s"
+                READY=true
+                break
+              fi
             fi
-            echo "Attempt $i/15..."
+            echo "Attempt $i/30 — HTTP: $HTTP_CODE"
           done
 
-      - name: Display Connection Info
-        run: |
-          TUNNEL_JSON=$(curl -s http://localhost:4040/api/tunnels)
+          if [ "$READY" = "false" ]; then
+            echo "=== ngrok log ==="
+            cat /tmp/ngrok.log || true
+            echo "=== stdout ==="
+            cat /tmp/ngrok_stdout.log || true
+            exit 1
+          fi
 
+      - name: Show Connection Info
+        run: |
+          TUNNEL_JSON=$(curl -s http://127.0.0.1:4040/api/tunnels)
           PUBLIC_URL=$(echo "$TUNNEL_JSON" | jq -r '.tunnels[0].public_url')
           HOST=$(echo "$PUBLIC_URL" | sed 's|tcp://||' | cut -d: -f1)
           PORT=$(echo "$PUBLIC_URL" | sed 's|tcp://||' | cut -d: -f2)
 
           echo ""
-          echo "╔══════════════════════════════════════════╗"
-          echo "║          VPS CONNECTION READY            ║"
-          echo "╠══════════════════════════════════════════╣"
-          echo "║  Host : $HOST"
-          echo "║  Port : $PORT"
-          echo "║  User : root"
-          echo "║  Pass : VPS@Sentinel2024!"
-          echo "╠══════════════════════════════════════════╣"
-          echo "║  SSH Command:                            ║"
-          echo "║  ssh root@$HOST -p $PORT"
-          echo "╠══════════════════════════════════════════╣"
-          echo "║  Specs: 4 vCPU | 16GB RAM | 14GB SSD   ║"
-          echo "║  Duration: ${{ github.event.inputs.session_hours }} hours"
-          echo "╚══════════════════════════════════════════╝"
-          echo ""
+          echo "╔══════════════════════════════════════════════╗"
+          echo "║            VPS IS LIVE                       ║"
+          echo "╠══════════════════════════════════════════════╣"
+          printf "║  ssh root@%-32s║\n" "$HOST -p $PORT"
+          echo "╠══════════════════════════════════════════════╣"
+          echo "║  Password : VPS@Sentinel2024!                ║"
+          echo "║  CPU      : $(nproc) vCPU                            ║"
+          echo "║  RAM      : $(free -h | awk '/^Mem:/{print $2}')                          ║"
+          echo "║  Duration : ${{ github.event.inputs.session_hours }} hours                          ║"
+          echo "╚══════════════════════════════════════════════╝"
 
-          # Save for heartbeat reference
-          echo "HOST=$HOST" >> /tmp/vps_info.env
-          echo "PORT=$PORT" >> /tmp/vps_info.env
+          # حفظ للـ heartbeat
+          echo "$HOST $PORT" > /tmp/conn.txt
 
       - name: Session Heartbeat
         run: |
-          source /tmp/vps_info.env
+          read HOST PORT < /tmp/conn.txt
           DURATION_S=$(( ${{ github.event.inputs.session_hours }} * 3600 ))
           ELAPSED=0
-          TICK=60
-
-          echo "Session started: $(date '+%Y-%m-%d %H:%M:%S UTC')"
-          echo "Session ends:    $(date -d "+${{ github.event.inputs.session_hours }} hours" '+%Y-%m-%d %H:%M:%S UTC')"
-          echo "---"
 
           while [ $ELAPSED -lt $DURATION_S ]; do
-            sleep $TICK
-            ELAPSED=$(( ELAPSED + TICK ))
-            REMAINING=$(( DURATION_S - ELAPSED ))
-            MINS=$(( REMAINING / 60 ))
+            sleep 60
+            ELAPSED=$(( ELAPSED + 60 ))
+            REMAINING_M=$(( (DURATION_S - ELAPSED) / 60 ))
             LOAD=$(uptime | awk -F'load average:' '{print $2}' | xargs)
-            MEM=$(free -h | awk '/^Mem:/{printf "%s used / %s total", $3, $2}')
+            MEM=$(free -h | awk '/^Mem:/{printf "%s/%s", $3, $2}')
 
-            echo "[$(date '+%H:%M:%S')] ⏱ ${MINS}m left | Load: ${LOAD} | RAM: ${MEM} | SSH: $HOST:$PORT"
+            echo "[$(date '+%H:%M:%S')] ${REMAINING_M}m left | Load:${LOAD} | RAM:${MEM} | $HOST:$PORT"
 
-            # Auto-restart ngrok if crashed
-            if ! pgrep -x "ngrok" > /dev/null; then
-              echo "⚠ ngrok down — restarting..."
-              ngrok tcp 22 --log=stdout --log-format=json > /tmp/ngrok.log 2>&1 &
-              sleep 5
-              NEW_URL=$(curl -s http://localhost:4040/api/tunnels | jq -r '.tunnels[0].public_url')
-              echo "✓ New tunnel: $NEW_URL"
+            # أعد تشغيل ngrok لو مات
+            if ! kill -0 $(cat /tmp/ngrok.pid 2>/dev/null) 2>/dev/null; then
+              echo "ngrok died — restarting..."
+              nohup ngrok tcp 22 --log=/tmp/ngrok.log --log-format=json > /tmp/ngrok_stdout.log 2>&1 &
+              echo $! > /tmp/ngrok.pid
+              sleep 8
+              NEW_URL=$(curl -s http://127.0.0.1:4040/api/tunnels | jq -r '.tunnels[0].public_url')
+              echo "New tunnel: $NEW_URL"
             fi
           done
-
-          echo "Session complete: $(date '+%Y-%m-%d %H:%M:%S UTC')"
