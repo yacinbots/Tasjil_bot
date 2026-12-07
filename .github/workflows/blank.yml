@@ -1,10 +1,10 @@
-name: Free Linux VPS — ngrok Tunnel
+name: VPS — R2 + Facebook Bot + Telegram Admin
 
 on:
   workflow_dispatch:
     inputs:
       session_hours:
-        description: 'Session duration (max 6 hours)'
+        description: 'Session duration (max 6)'
         required: false
         default: '6'
         type: choice
@@ -16,24 +16,47 @@ jobs:
     timeout-minutes: 370
 
     steps:
+      # ══════════════════════════════════════════
+      # 1 — مواصفات السيرفر
+      # ══════════════════════════════════════════
       - name: System Specs
         run: |
           echo "========================================"
-          echo "CPU:   $(nproc) vCPU — $(grep 'model name' /proc/cpuinfo | head -1 | cut -d: -f2 | xargs)"
-          echo "RAM:   $(free -h | awk '/^Mem:/{print $2}') total"
-          echo "DISK:  $(df -h / | awk 'NR==2{print $2}') total / $(df -h / | awk 'NR==2{print $4}') free"
+          echo "CPU:   $(nproc) vCPU"
+          echo "RAM:   $(free -h | awk '/^Mem:/{print $2}')"
+          echo "DISK:  $(df -h / | awk 'NR==2{print $4}') free"
           echo "OS:    $(lsb_release -d | cut -f2)"
           echo "========================================"
 
+      # ══════════════════════════════════════════
+      # 2 — تثبيت الحزم
+      # ══════════════════════════════════════════
       - name: Install Packages
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             curl wget git vim nano htop \
             openssh-server tmux screen \
-            net-tools jq python3 python3-pip \
-            build-essential unzip
+            net-tools jq unzip \
+            nginx \
+            php8.3 php8.3-fpm php8.3-sqlite3 \
+            php8.3-curl php8.3-mbstring php8.3-xml php8.3-apcu \
+            sqlite3 \
+            python3 python3-pip python3-venv \
+            build-essential
 
+          # pip packages للـ Telegram bot
+          pip3 install -q \
+            python-telegram-bot==20.7 \
+            boto3 \
+            psutil \
+            requests
+
+          echo "Packages ready"
+
+      # ══════════════════════════════════════════
+      # 3 — SSH
+      # ══════════════════════════════════════════
       - name: Configure SSH
         run: |
           sudo mkdir -p /var/run/sshd
@@ -45,10 +68,15 @@ jobs:
           PubkeyAuthentication yes
           EOF
 
-          sudo systemctl restart ssh || sudo service ssh restart
-          echo "SSH status: $(sudo service ssh status | grep -o 'active (running)')"
+          sudo systemctl restart ssh
+          echo "SSH: $(sudo systemctl is-active ssh)"
 
-      - name: Install ngrok
+      # ══════════════════════════════════════════
+      # 4 — ngrok
+      # ══════════════════════════════════════════
+      - name: Install & Auth ngrok
+        env:
+          NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
         run: |
           curl -sSL https://ngrok-agent.s3.amazonaws.com/ngrok.asc \
             | sudo tee /etc/apt/trusted.gpg.d/ngrok.asc >/dev/null
@@ -56,82 +84,393 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/ngrok.list
           sudo apt-get update -qq
           sudo apt-get install -y ngrok
-          ngrok version
 
-      - name: Authenticate ngrok
-        env:
-          NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
-        run: |
           if [ -z "$NGROK_AUTH_TOKEN" ]; then
-            echo "ERROR: NGROK_AUTH_TOKEN secret missing!"
-            exit 1
+            echo "ERROR: NGROK_AUTH_TOKEN missing"; exit 1
           fi
           ngrok config add-authtoken "$NGROK_AUTH_TOKEN"
+          echo "ngrok $(ngrok version) — authenticated"
 
-      # الفرق الرئيسي — nohup بدل background job عادي
-      - name: Start ngrok + Wait for Tunnel
+      # ══════════════════════════════════════════
+      # 5 — تحميل الملفات من Cloudflare R2
+      # ══════════════════════════════════════════
+      - name: Download Files from R2
+        env:
+          CF_R2_ACCESS_KEY_ID:     ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          CF_R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
+          CF_R2_ENDPOINT:          ${{ secrets.CF_R2_ENDPOINT }}
+          CF_R2_BUCKET:            ${{ secrets.CF_R2_BUCKET }}
         run: |
-          # Start ngrok with nohup — أكثر استقراراً من &
+          python3 << 'PYEOF'
+          import boto3, os, sys
+          from botocore.client import Config
+
+          s3 = boto3.client(
+              's3',
+              endpoint_url        = os.environ['CF_R2_ENDPOINT'],
+              aws_access_key_id   = os.environ['CF_R2_ACCESS_KEY_ID'],
+              aws_secret_access_key = os.environ['CF_R2_SECRET_ACCESS_KEY'],
+              config              = Config(signature_version='s3v4'),
+              region_name         = 'auto'
+          )
+
+          bucket  = os.environ['CF_R2_BUCKET']
+          dest    = os.path.expanduser('~')
+
+          print(f"Connecting to R2 bucket: {bucket}")
+
+          paginator = s3.get_paginator('list_objects_v2')
+          pages     = paginator.paginate(Bucket=bucket)
+
+          downloaded = 0
+          for page in pages:
+              for obj in page.get('Contents', []):
+                  key      = obj['Key']
+                  size     = obj['Size']
+                  local    = os.path.join(dest, os.path.basename(key))
+                  s3.download_file(bucket, key, local)
+                  print(f"  ✓ {key} ({size/1024:.1f} KB) → {local}")
+                  downloaded += 1
+
+          print(f"\nTotal downloaded: {downloaded} files")
+          PYEOF
+
+          echo "Files in home:"
+          ls -lh ~/bot_djezzy.php ~/bot_config.json ~/run_fb_bot.sh ~/tele_bot_v1.py 2>/dev/null || true
+
+      # ══════════════════════════════════════════
+      # 6 — تشغيل Facebook Bot (run_fb_bot.sh)
+      # ══════════════════════════════════════════
+      - name: Run Facebook Bot
+        run: |
+          chmod +x ~/run_fb_bot.sh
+          bash ~/run_fb_bot.sh
+          echo "Facebook bot launched"
+
+      # ══════════════════════════════════════════
+      # 7 — Telegram Admin Bot
+      # ══════════════════════════════════════════
+      - name: Launch Telegram Admin Bot
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_ID:  ${{ secrets.TG_ADMIN_ID }}
+        run: |
+          cat > ~/tg_admin_bot.py << 'PYEOF'
+          import os, sys, asyncio, subprocess, psutil, time, glob
+          from datetime import datetime, timezone
+          from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+          from telegram.ext import (
+              Application, CommandHandler, MessageHandler,
+              CallbackQueryHandler, ContextTypes, filters
+          )
+
+          TOKEN    = os.environ['TG_BOT_TOKEN']
+          ADMIN_ID = int(os.environ['TG_ADMIN_ID'])
+          START_TS = time.time()
+          SESSION_HOURS = int(os.environ.get('SESSION_HOURS', '6'))
+
+          # ── Auth decorator ──────────────────────────────
+          def admin_only(func):
+              async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+                  uid = update.effective_user.id if update.effective_user else 0
+                  if uid != ADMIN_ID:
+                      await update.effective_message.reply_text("⛔ غير مصرح")
+                      return
+                  return await func(update, ctx)
+              return wrapper
+
+          # ── Helpers ─────────────────────────────────────
+          def run_cmd(cmd: str) -> str:
+              try:
+                  r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
+                  out = (r.stdout + r.stderr).strip()
+                  return out[:3800] if out else "(لا يوجد output)"
+              except subprocess.TimeoutExpired:
+                  return "⏱ انتهى الوقت (15s)"
+              except Exception as e:
+                  return f"خطأ: {e}"
+
+          def service_status(name: str) -> str:
+              r = subprocess.run(
+                  ['systemctl', 'is-active', name],
+                  capture_output=True, text=True
+              )
+              return "🟢" if r.stdout.strip() == 'active' else "🔴"
+
+          def fb_bot_status() -> str:
+              r = subprocess.run(
+                  'curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/bot_djezzy.php',
+                  shell=True, capture_output=True, text=True
+              )
+              code = r.stdout.strip()
+              return "🟢 يعمل" if code in ('200', '405') else f"🔴 HTTP {code}"
+
+          def time_remaining() -> str:
+              elapsed  = time.time() - START_TS
+              total    = SESSION_HOURS * 3600
+              remain   = max(0, total - elapsed)
+              h, m     = divmod(int(remain), 3600)
+              m, s     = divmod(m, 60)
+              return f"{h}h {m}m {s}s"
+
+          def server_info() -> str:
+              cpu   = psutil.cpu_percent(interval=1)
+              mem   = psutil.virtual_memory()
+              disk  = psutil.disk_usage('/')
+              boot  = datetime.fromtimestamp(psutil.boot_time()).strftime('%H:%M:%S')
+              return (
+                  f"🖥 *معلومات السيرفر*\n"
+                  f"━━━━━━━━━━━━━━━━━━\n"
+                  f"🔧 CPU: `{cpu}%`\n"
+                  f"💾 RAM: `{mem.used/1e9:.1f}GB / {mem.total/1e9:.1f}GB` ({mem.percent}%)\n"
+                  f"💿 Disk: `{disk.used/1e9:.1f}GB / {disk.total/1e9:.1f}GB` ({disk.percent}%)\n"
+                  f"⏰ Boot: `{boot}`\n"
+                  f"⏳ Remaining: `{time_remaining()}`\n"
+                  f"━━━━━━━━━━━━━━━━━━\n"
+                  f"📡 nginx:   {service_status('nginx')}\n"
+                  f"📡 php-fpm: {service_status('php8.3-fpm')}\n"
+                  f"📱 FB Bot:  {fb_bot_status()}\n"
+                  f"🤖 TG Bot:  🟢 يعمل\n"
+              )
+
+          # ── /start ──────────────────────────────────────
+          @admin_only
+          async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              kb = [
+                  [InlineKeyboardButton("📊 حالة السيرفر", callback_data="status"),
+                   InlineKeyboardButton("📁 الملفات",      callback_data="files")],
+                  [InlineKeyboardButton("📋 العمليات",     callback_data="procs"),
+                   InlineKeyboardButton("📜 Logs",          callback_data="logs")],
+                  [InlineKeyboardButton("🔄 أعد تشغيل FB", callback_data="restart_fb"),
+                   InlineKeyboardButton("⚡ أمر مباشر",    callback_data="shell")],
+                  [InlineKeyboardButton("⏳ الوقت المتبقي", callback_data="time")],
+              ]
+              await update.message.reply_text(
+                  "🛡 *Sentinel VPS Admin*\n\nاختر أمراً:",
+                  parse_mode='Markdown',
+                  reply_markup=InlineKeyboardMarkup(kb)
+              )
+
+          # ── /status ─────────────────────────────────────
+          @admin_only
+          async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              await update.message.reply_text(server_info(), parse_mode='Markdown')
+
+          # ── /files [path] ────────────────────────────────
+          @admin_only
+          async def cmd_files(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              path = ' '.join(ctx.args) if ctx.args else '~'
+              out  = run_cmd(f"ls -lh {path} 2>&1")
+              await update.message.reply_text(f"📁 `{path}`:\n```\n{out}\n```", parse_mode='Markdown')
+
+          # ── /get <file> — يرسل الملف ────────────────────
+          @admin_only
+          async def cmd_get(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              if not ctx.args:
+                  await update.message.reply_text("استخدام: /get <مسار الملف>"); return
+              path = os.path.expanduser(ctx.args[0])
+              if not os.path.exists(path):
+                  await update.message.reply_text(f"❌ الملف غير موجود: {path}"); return
+              if os.path.getsize(path) > 50 * 1024 * 1024:
+                  await update.message.reply_text("❌ الملف أكبر من 50MB"); return
+              with open(path, 'rb') as f:
+                  await update.message.reply_document(f, filename=os.path.basename(path))
+
+          # ── /run <cmd> — أمر مباشر ──────────────────────
+          @admin_only
+          async def cmd_run(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              if not ctx.args:
+                  await update.message.reply_text("استخدام: /run <أمر>"); return
+              cmd = ' '.join(ctx.args)
+              out = run_cmd(cmd)
+              await update.message.reply_text(f"```\n$ {cmd}\n{out}\n```", parse_mode='Markdown')
+
+          # ── /logs — آخر 50 سطر من الـ logs ─────────────
+          @admin_only
+          async def cmd_logs(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              logs = {
+                  'nginx_error':  '/var/log/nginx/error.log',
+                  'tunnel':       os.path.expanduser('~/tunnel.log'),
+                  'watchdog':     os.path.expanduser('~/watchdog.log'),
+                  'bot_startup':  os.path.expanduser('~/bot_startup.log'),
+              }
+              name = ctx.args[0] if ctx.args else 'tunnel'
+              path = logs.get(name, logs['tunnel'])
+              out  = run_cmd(f"tail -50 {path} 2>&1")
+              await update.message.reply_text(
+                  f"📜 *{name}*:\n```\n{out}\n```",
+                  parse_mode='Markdown'
+              )
+
+          # ── /restart_fb ──────────────────────────────────
+          @admin_only
+          async def cmd_restart_fb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              await update.message.reply_text("🔄 جاري إعادة تشغيل FB bot...")
+              out = run_cmd("sudo systemctl restart nginx php8.3-fpm 2>&1")
+              await update.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
+              status = fb_bot_status()
+              await update.message.reply_text(f"FB Bot: {status}")
+
+          # ── استقبال الملفات المرفوعة ──────────────────────
+          @admin_only
+          async def handle_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              doc  = update.message.document
+              name = doc.file_name
+              dest = os.path.expanduser(f"~/{name}")
+              file = await doc.get_file()
+              await file.download_to_drive(dest)
+              await update.message.reply_text(f"✅ تم رفع `{name}` إلى `{dest}`", parse_mode='Markdown')
+
+          # ── Callback buttons ─────────────────────────────
+          @admin_only
+          async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              q    = update.callback_query
+              data = q.data
+              await q.answer()
+
+              if data == "status":
+                  await q.message.reply_text(server_info(), parse_mode='Markdown')
+
+              elif data == "files":
+                  out = run_cmd("ls -lh ~ 2>&1")
+                  await q.message.reply_text(f"📁 Home:\n```\n{out}\n```", parse_mode='Markdown')
+
+              elif data == "procs":
+                  out = run_cmd("ps aux --sort=-%mem | head -15")
+                  await q.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
+
+              elif data == "logs":
+                  out = run_cmd("tail -30 ~/tunnel.log 2>&1")
+                  await q.message.reply_text(f"📜 Tunnel log:\n```\n{out}\n```", parse_mode='Markdown')
+
+              elif data == "restart_fb":
+                  out = run_cmd("sudo systemctl restart nginx php8.3-fpm 2>&1")
+                  await q.message.reply_text(f"🔄 Restarted:\n```\n{out}\n```", parse_mode='Markdown')
+
+              elif data == "shell":
+                  await q.message.reply_text(
+                      "⚡ أرسل الأمر مباشرة بـ:\n`/run <أمر>`",
+                      parse_mode='Markdown'
+                  )
+
+              elif data == "time":
+                  total   = SESSION_HOURS * 3600
+                  elapsed = time.time() - START_TS
+                  pct     = min(100, int(elapsed / total * 100))
+                  bar     = "█" * (pct // 10) + "░" * (10 - pct // 10)
+                  await q.message.reply_text(
+                      f"⏳ *الوقت المتبقي*\n"
+                      f"`{bar}` {pct}%\n"
+                      f"متبقي: `{time_remaining()}`",
+                      parse_mode='Markdown'
+                  )
+
+          # ── Warning قبل 15 دقيقة من الانتهاء ───────────
+          async def expiry_warning(ctx: ContextTypes.DEFAULT_TYPE):
+              total   = SESSION_HOURS * 3600
+              elapsed = time.time() - START_TS
+              remain  = total - elapsed
+              if 840 <= remain <= 960:   # ~15 دقيقة
+                  await ctx.bot.send_message(
+                      ADMIN_ID,
+                      f"⚠️ *تحذير:* الجلسة ستنتهي خلال 15 دقيقة!\n"
+                      f"متبقي: `{time_remaining()}`",
+                      parse_mode='Markdown'
+                  )
+              if remain <= 60:
+                  await ctx.bot.send_message(ADMIN_ID, "🔴 *الجلسة على وشك الانتهاء!*", parse_mode='Markdown')
+
+          # ── Main ─────────────────────────────────────────
+          async def main():
+              app = Application.builder().token(TOKEN).build()
+
+              app.add_handler(CommandHandler("start",      cmd_start))
+              app.add_handler(CommandHandler("status",     cmd_status))
+              app.add_handler(CommandHandler("files",      cmd_files))
+              app.add_handler(CommandHandler("get",        cmd_get))
+              app.add_handler(CommandHandler("run",        cmd_run))
+              app.add_handler(CommandHandler("logs",       cmd_logs))
+              app.add_handler(CommandHandler("restart_fb", cmd_restart_fb))
+              app.add_handler(CallbackQueryHandler(handle_callback))
+              app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
+
+              # Job: تحقق كل دقيقة من الوقت المتبقي
+              app.job_queue.run_repeating(expiry_warning, interval=60, first=60)
+
+              # رسالة البداية
+              await app.bot.send_message(
+                  ADMIN_ID,
+                  f"🛡 *Sentinel VPS جاهز*\n"
+                  f"━━━━━━━━━━━━━━━━━━\n"
+                  f"{server_info()}\n"
+                  f"اكتب /start للقائمة",
+                  parse_mode='Markdown'
+              )
+
+              await app.run_polling(drop_pending_updates=True)
+
+          if __name__ == '__main__':
+              asyncio.run(main())
+          PYEOF
+
+          echo "Telegram admin bot written"
+
+      # ══════════════════════════════════════════
+      # 8 — تشغيل ngrok + انتظار الـ Tunnel
+      # ══════════════════════════════════════════
+      - name: Start ngrok Tunnel
+        run: |
           nohup ngrok tcp 22 \
             --log=/tmp/ngrok.log \
             --log-format=json \
             --log-level=info \
             > /tmp/ngrok_stdout.log 2>&1 &
-
-          echo "ngrok PID: $!"
           echo $! > /tmp/ngrok.pid
 
-          # انتظر حتى يصبح API جاهز — 30 محاولة كل ثانيتين
           echo "Waiting for ngrok API..."
-          READY=false
           for i in $(seq 1 30); do
             sleep 2
-            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:4040/api/tunnels 2>/dev/null || echo "000")
-            if [ "$HTTP_CODE" = "200" ]; then
-              TUNNEL_COUNT=$(curl -s http://127.0.0.1:4040/api/tunnels | jq '.tunnels | length')
-              if [ "$TUNNEL_COUNT" -gt "0" ]; then
-                echo "Tunnel ready after ${i}x2s"
-                READY=true
-                break
-              fi
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:4040/api/tunnels 2>/dev/null || echo "000")
+            if [ "$CODE" = "200" ]; then
+              COUNT=$(curl -s http://127.0.0.1:4040/api/tunnels | jq '.tunnels | length')
+              [ "$COUNT" -gt 0 ] && { echo "Tunnel ready (attempt $i)"; break; }
             fi
-            echo "Attempt $i/30 — HTTP: $HTTP_CODE"
+            echo "Attempt $i/30 — HTTP $CODE"
           done
 
-          if [ "$READY" = "false" ]; then
-            echo "=== ngrok log ==="
-            cat /tmp/ngrok.log || true
-            echo "=== stdout ==="
-            cat /tmp/ngrok_stdout.log || true
-            exit 1
-          fi
-
-      - name: Show Connection Info
-        run: |
           TUNNEL_JSON=$(curl -s http://127.0.0.1:4040/api/tunnels)
           PUBLIC_URL=$(echo "$TUNNEL_JSON" | jq -r '.tunnels[0].public_url')
           HOST=$(echo "$PUBLIC_URL" | sed 's|tcp://||' | cut -d: -f1)
           PORT=$(echo "$PUBLIC_URL" | sed 's|tcp://||' | cut -d: -f2)
 
+          echo "HOST=$HOST" >> /tmp/conn.env
+          echo "PORT=$PORT" >> /tmp/conn.env
+
           echo ""
           echo "╔══════════════════════════════════════════════╗"
-          echo "║            VPS IS LIVE                       ║"
-          echo "╠══════════════════════════════════════════════╣"
-          printf "║  ssh root@%-32s║\n" "$HOST -p $PORT"
-          echo "╠══════════════════════════════════════════════╣"
-          echo "║  Password : VPS@Sentinel2024!                ║"
-          echo "║  CPU      : $(nproc) vCPU                            ║"
-          echo "║  RAM      : $(free -h | awk '/^Mem:/{print $2}')                          ║"
-          echo "║  Duration : ${{ github.event.inputs.session_hours }} hours                          ║"
+          echo "║  ssh root@$HOST -p $PORT"
+          echo "║  Password: VPS@Sentinel2024!"
           echo "╚══════════════════════════════════════════════╝"
 
-          # حفظ للـ heartbeat
-          echo "$HOST $PORT" > /tmp/conn.txt
-
-      - name: Session Heartbeat
+      # ══════════════════════════════════════════
+      # 9 — تشغيل Telegram Bot + Heartbeat
+      # ══════════════════════════════════════════
+      - name: Run Telegram Bot + Session Heartbeat
+        env:
+          TG_BOT_TOKEN:   ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_ID:    ${{ secrets.TG_ADMIN_ID }}
+          SESSION_HOURS:  ${{ github.event.inputs.session_hours }}
         run: |
-          read HOST PORT < /tmp/conn.txt
-          DURATION_S=$(( ${{ github.event.inputs.session_hours }} * 3600 ))
+          source /tmp/conn.env
+
+          # شغّل Telegram admin bot في الخلفية
+          nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
+          TG_PID=$!
+          echo "Telegram bot PID: $TG_PID"
+          sleep 5
+
+          # Heartbeat loop
+          DURATION_S=$(( SESSION_HOURS * 3600 ))
           ELAPSED=0
 
           while [ $ELAPSED -lt $DURATION_S ]; do
@@ -141,7 +480,7 @@ jobs:
             LOAD=$(uptime | awk -F'load average:' '{print $2}' | xargs)
             MEM=$(free -h | awk '/^Mem:/{printf "%s/%s", $3, $2}')
 
-            echo "[$(date '+%H:%M:%S')] ${REMAINING_M}m left | Load:${LOAD} | RAM:${MEM} | $HOST:$PORT"
+            echo "[$(date '+%H:%M:%S')] ${REMAINING_M}m left | Load: ${LOAD} | RAM: ${MEM}"
 
             # أعد تشغيل ngrok لو مات
             if ! kill -0 $(cat /tmp/ngrok.pid 2>/dev/null) 2>/dev/null; then
@@ -149,7 +488,12 @@ jobs:
               nohup ngrok tcp 22 --log=/tmp/ngrok.log --log-format=json > /tmp/ngrok_stdout.log 2>&1 &
               echo $! > /tmp/ngrok.pid
               sleep 8
-              NEW_URL=$(curl -s http://127.0.0.1:4040/api/tunnels | jq -r '.tunnels[0].public_url')
-              echo "New tunnel: $NEW_URL"
+            fi
+
+            # أعد تشغيل TG bot لو مات
+            if ! kill -0 $TG_PID 2>/dev/null; then
+              echo "TG bot died — restarting..."
+              nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
+              TG_PID=$!
             fi
           done
