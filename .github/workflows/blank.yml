@@ -13,9 +13,12 @@ on:
 jobs:
   vps:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 370
 
     steps:
+      # ══════════════════════════════════════════
+      # 1 — مواصفات السيرفر
+      # ══════════════════════════════════════════
       - name: System Specs
         run: |
           echo "========================================"
@@ -25,321 +28,472 @@ jobs:
           echo "OS:    $(lsb_release -d | cut -f2)"
           echo "========================================"
 
-      - name: Add PHP PPA & Install Packages
+      # ══════════════════════════════════════════
+      # 2 — تثبيت الحزم
+      # ══════════════════════════════════════════
+      - name: Install Packages
         run: |
-          sudo add-apt-repository ppa:ondrej/php -y
           sudo apt-get update -qq
-          PHP_VER=$(apt-cache search --names-only 'php[0-9]+\.[0-9]+-fpm' \
-            | grep -oP 'php\K[0-9]+\.[0-9]+(?=-fpm)' \
-            | sort -V | tail -1)
-          if [ -z "$PHP_VER" ]; then
-            echo "ERROR: PHP version not detected"
-            exit 1
-          fi
-          echo "PHP_VER=$PHP_VER" >> "$GITHUB_ENV"
           sudo apt-get install -y -qq \
-            curl wget git vim nano htop openssh-server tmux screen \
-            net-tools jq unzip sqlite3 nginx \
-            php${PHP_VER} php${PHP_VER}-fpm php${PHP_VER}-sqlite3 \
-            php${PHP_VER}-curl php${PHP_VER}-mbstring \
-            php${PHP_VER}-xml php${PHP_VER}-apcu \
-            python3 python3-pip python3-venv build-essential
-          php -v
+            curl wget git vim nano htop \
+            openssh-server tmux screen \
+            net-tools jq unzip \
+            nginx \
+            php8.3 php8.3-fpm php8.3-sqlite3 \
+            php8.3-curl php8.3-mbstring php8.3-xml php8.3-apcu \
+            sqlite3 \
+            python3 python3-pip python3-venv \
+            build-essential
 
-      - name: Install Python Packages
-        run: |
-          pip3 install -q --break-system-packages httpx boto3 psutil requests
+          # pip packages للـ Telegram bot
+          pip3 install -q \
+            python-telegram-bot==20.7 \
+            boto3 \
+            psutil \
+            requests
 
+          echo "Packages ready"
+
+      # ══════════════════════════════════════════
+      # 3 — SSH
+      # ══════════════════════════════════════════
       - name: Configure SSH
-        env:
-          VPS_ROOT_PASSWORD: ${{ secrets.VPS_ROOT_PASSWORD }}
         run: |
-          set -e
-          if [ -z "$VPS_ROOT_PASSWORD" ]; then echo "ERROR: VPS_ROOT_PASSWORD missing"; exit 1; fi
           sudo mkdir -p /var/run/sshd
-          printf 'root:%s\n' "$VPS_ROOT_PASSWORD" | sudo chpasswd
-          printf 'PermitRootLogin yes\nPasswordAuthentication yes\nPubkeyAuthentication yes\n' \
-            | sudo tee /etc/ssh/sshd_config.d/00-vps.conf
-          sudo sshd -t
+          echo "root:VPS@Sentinel2024!" | sudo chpasswd
+
+          sudo tee /etc/ssh/sshd_config.d/vps.conf > /dev/null <<'EOF'
+          PermitRootLogin yes
+          PasswordAuthentication yes
+          PubkeyAuthentication yes
+          EOF
+
           sudo systemctl restart ssh
           echo "SSH: $(sudo systemctl is-active ssh)"
 
-      - name: Install and Auth ngrok
+      # ══════════════════════════════════════════
+      # 4 — ngrok
+      # ══════════════════════════════════════════
+      - name: Install & Auth ngrok
         env:
           NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
         run: |
-          set -e
-          if [ -z "$NGROK_AUTH_TOKEN" ]; then echo "ERROR: NGROK_AUTH_TOKEN missing"; exit 1; fi
           curl -sSL https://ngrok-agent.s3.amazonaws.com/ngrok.asc \
             | sudo tee /etc/apt/trusted.gpg.d/ngrok.asc >/dev/null
           echo "deb https://ngrok-agent.s3.amazonaws.com buster main" \
             | sudo tee /etc/apt/sources.list.d/ngrok.list
           sudo apt-get update -qq
           sudo apt-get install -y ngrok
-          ngrok config add-authtoken "$NGROK_AUTH_TOKEN"
 
+          if [ -z "$NGROK_AUTH_TOKEN" ]; then
+            echo "ERROR: NGROK_AUTH_TOKEN missing"; exit 1
+          fi
+          ngrok config add-authtoken "$NGROK_AUTH_TOKEN"
+          echo "ngrok $(ngrok version) — authenticated"
+
+      # ══════════════════════════════════════════
+      # 5 — تحميل الملفات من Cloudflare R2
+      # ══════════════════════════════════════════
       - name: Download Files from R2
         env:
-          CF_R2_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          CF_R2_ACCESS_KEY_ID:     ${{ secrets.CF_R2_ACCESS_KEY_ID }}
           CF_R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
-          CF_R2_ENDPOINT: ${{ secrets.CF_R2_ENDPOINT }}
-          CF_R2_BUCKET: ${{ secrets.CF_R2_BUCKET }}
+          CF_R2_ENDPOINT:          ${{ secrets.CF_R2_ENDPOINT }}
+          CF_R2_BUCKET:            ${{ secrets.CF_R2_BUCKET }}
         run: |
-          set -e
-          python3 -c "
-import boto3, os
-from botocore.client import Config
-for k in ['CF_R2_ACCESS_KEY_ID','CF_R2_SECRET_ACCESS_KEY','CF_R2_ENDPOINT','CF_R2_BUCKET']:
-    if not os.environ.get(k): raise RuntimeError('Missing: '+k)
-s3 = boto3.client('s3',
-    endpoint_url=os.environ['CF_R2_ENDPOINT'],
-    aws_access_key_id=os.environ['CF_R2_ACCESS_KEY_ID'],
-    aws_secret_access_key=os.environ['CF_R2_SECRET_ACCESS_KEY'],
-    config=Config(signature_version='s3v4'), region_name='auto')
-bucket=os.environ['CF_R2_BUCKET']
-dest=os.path.expanduser('~')
-count=0
-for page in s3.get_paginator('list_objects_v2').paginate(Bucket=bucket):
-    for obj in page.get('Contents',[]):
-        key=obj['Key']
-        if key.endswith('/') or obj['Size']==0: continue
-        local=os.path.join(dest,os.path.basename(key))
-        s3.download_file(bucket,key,local)
-        print('OK:',key)
-        count+=1
-print('Total:',count)
-"
-          ls -lh ~
+          python3 << 'PYEOF'
+          import boto3, os, sys
+          from botocore.client import Config
 
+          s3 = boto3.client(
+              's3',
+              endpoint_url        = os.environ['CF_R2_ENDPOINT'],
+              aws_access_key_id   = os.environ['CF_R2_ACCESS_KEY_ID'],
+              aws_secret_access_key = os.environ['CF_R2_SECRET_ACCESS_KEY'],
+              config              = Config(signature_version='s3v4'),
+              region_name         = 'auto'
+          )
+
+          bucket  = os.environ['CF_R2_BUCKET']
+          dest    = os.path.expanduser('~')
+
+          print(f"Connecting to R2 bucket: {bucket}")
+
+          paginator = s3.get_paginator('list_objects_v2')
+          pages     = paginator.paginate(Bucket=bucket)
+
+          downloaded = 0
+          for page in pages:
+              for obj in page.get('Contents', []):
+                  key      = obj['Key']
+                  size     = obj['Size']
+                  local    = os.path.join(dest, os.path.basename(key))
+                  s3.download_file(bucket, key, local)
+                  print(f"  ✓ {key} ({size/1024:.1f} KB) → {local}")
+                  downloaded += 1
+
+          print(f"\nTotal downloaded: {downloaded} files")
+          PYEOF
+
+          echo "Files in home:"
+          ls -lh ~/bot_djezzy.php ~/bot_config.json ~/run_fb_bot.sh ~/tele_bot_v1.py 2>/dev/null || true
+
+      # ══════════════════════════════════════════
+      # 6 — تشغيل Facebook Bot (run_fb_bot.sh)
+      # ══════════════════════════════════════════
       - name: Run Facebook Bot
         run: |
-          set -e
-          if [ ! -f ~/run_fb_bot.sh ]; then echo "ERROR: run_fb_bot.sh not found"; exit 1; fi
           chmod +x ~/run_fb_bot.sh
           bash ~/run_fb_bot.sh
+          echo "Facebook bot launched"
 
-      - name: Write and Verify Telegram Bot
-        run: |
-          set -e
-          cat > /tmp/bot_b64.txt << 'B64EOF'
-aW1wb3J0IG9zLCB0aW1lLCBhc3luY2lvLCBzdWJwcm9jZXNzLCBwc3V0aWwsIGh0dHB4CgpUT
-0tFTiAgICAgICAgID0gb3MuZW52aXJvblsiVEdfQk9UX1RPS0VOIl0KQURNSU5fSUQgICAgICA
-9IGludChvcy5lbnZpcm9uWyJUR19BRE1JTl9JRCJdKQpTRVNTSU9OX0hPVVJTID0gaW50KG9z
-LmVudmlyb24uZ2V0KCJTRVNTSU9OX0hPVVJTIiwgIjYiKSkKUEhQX1ZFUiAgICAgICA9IG9zL
-mVudmlyb24uZ2V0KCJQSFBfVkVSIiwgIjguMyIpClNUQVJUX1RTICAgICAgPSB0aW1lLnRpbW
-UoKQpBUElfQkFTRSAgICAgID0gZiJodHRwczovL2FwaS50ZWxlZ3JhbS5vcmcvYm90e1RPS0V
-OfSIKCmFzeW5jIGRlZiB0ZyhjbGllbnQsIG1ldGhvZCwgKiprKToKICAgIHIgPSBhd2FpdCBjb
-Gllb
-nQucG9zdChmIntBUElfQkFTRX0ve21ldGhvZH0iLCBqc29uPWssIHRpbWVvdXQ9MTApCiAgICB
-yZXR1cm4gci5qc29uKCkKCmFzeW5jIGRlZiBzZW5kKGNsaWVudCwgY2hhdF9pZCwgdGV4dCwg
-cmVwbHlfbWFya3VwPU5vbmUpOgogICAgcCA9IGRpY3QoY2hhdF9pZD1jaGF0X2lkLCB0ZXh0P
-XN0cih0ZXh0KVs6NDA5Nl0pCiAgICBpZiByZXBseV9tYXJrdXA6CiAgICAgICAgcFsicmVwbH
-lfbWFya3VwIl0gPSByZXBseV9tYXJrdXAKICAgIGF3YWl0IHRnKGNsaWVudCwgInNlbmRNZXN
-zYWdlIiwgKipwKQoKYXN5bmMgZGVmIGFuc3dlcl9jYihjbGllbnQsIGNiX2lkKToKICAgIGF3Y
-Gl0IHRnKGNsaWVudCwgImFuc3dlckNhbGxiYWNrUXVlcnkiLCBjYWxsYmFja19xdWVyeV9pZD
-1jYl9pZCkKCmRlZiBydW5fY21kKGNtZCk6CiAgICB0cnk6CiAgICAgICAgciA9IHN1YnByb2Nl
-c3MucnVuKGNtZCwgc2hlbGw9VHJ1ZSwgY2FwdHVyZV9vdXRwdXQ9VHJ1ZSwgdGV4dD1UcnVlL
-CB0aW1lb3V0PTE1KQogICAgICAgIG91dCA9IChyLnN0ZG91dCArIHIuc3RkZXJyKS5zdHJpcCg
-pCiAgICAgICAgcmV0dXJuIG91dFs6MzgwMF0gaWYgb3V0IGVsc2UgIihubyBvdXRwdXQpIgogI
-CAgZXhjZXB0IHN1YnByb2Nlc3MuVGltZW91dEV4cGlyZWQ6CiAgICAgICAgcmV0dXJuICJUaW
-1lb3V0IDE1cyIKICAgIGV4Y2VwdCBFeGNlcHRpb24gYXMgZToKICAgICAgICByZXR1cm4gZiJF
-cnJvcjoge2V9IgoKZGVmIHN2YyhuYW1lKToKICAgIHIgPSBzdWJwcm9jZXNzLnJ1bihbInN5c3
-RlbWN0bCIsICJpcy1hY3RpdmUiLCBuYW1lXSwgY2FwdHVyZV9vdXRwdXQ9VHJ1ZSwgdGV4dD1
-UcnVlKQogICAgcmV0dXJuICLwn5OiIiBpZiByLnN0ZG91dC5zdHJpcCgpID09ICJhY3RpdmUiI
-GVsc2UgIvCfkbQiCgpkZWYgZmJfc3RhdHVzKCk6CiAgICByID0gc3VicHJvY2Vzcy5ydW4oJ2
-N1cmwgLXMgLW8gL2Rldi9udWxsIC13ICIle2h0dHBfY29kZX0iIGh0dHA6Ly9sb2NhbGhvc3Q
-6ODA4MC9ib3RfZGplenpseS5waHAnLCBzaGVsbD1UcnVlLCBjYXB0dXJlX291dHB1dD1UcnVlL
-CB0ZXh0PVRydWUpCiAgICByZXR1cm4gIvCfk6IgeWFydW0iIGlmIHIuc3Rkb3V0LnN0cmlwKCk
-gaW4gKCIyMDAiLCAiNDA1IikgZWxzZSBmIvCfkbQgSFRUUCB7ci5zdGRvdXQuc3RyaXAoKX0i
-CgpkZWYgcmVtYWluaW5nKCk6CiAgICBzID0gbWF4KDAsIFNFU1NJT05fSE9VUlMgKiAzNjAwIC
-0gKHRpbWUudGltZSgpIC0gU1RBUlRfVFMpKQogICAgaCwgcmVtID0gZGl2bW9kKGludChzKSwg
-MzYwMCkKICAgIG0sIHMgPSBkaXZtb2QocmVtLCA2MCkKICAgIHJldHVybiBmIntofeB7bX0gey
-9zfXMiCgpkZWYgc2VydmVyX2luZm8oKToKICAgIGNwdSAgPSBwc3V0aWwuY3B1X3BlcmNlbnQo
-aW50ZXJ2YWw9MSkKICAgIG1lbSAgPSBwc3V0aWwudmlydHVhbF9tZW1vcnkoKQogICAgZGlzay
-A9IHBzdXRpbC5kaXNrX3VzYWdlKCIvIikKICAgIHJldHVybiAoCiAgICAgICAgZiLZhdaSZdmE
-Zd2YYdiqINin2YTYs9mK2LHZgdixXG4iCiAgICAgICAgZiJDUFU6IHtjcHV9JVxuIgogICAgI
-CAgIGYiUkFNOiB7bWVtLnVzZWQvMWU5Oi4xZn0ve21lbS50b3RhbC8xZTk6LjFmfSBHQiAoe2
-1lbS5wZXJjZW50fSUpXG4iCiAgICAgICAgZiJEaXNrOiB7ZGlzay51c2VkLzFlOTouMWZ9L3tk
-aXNrLnRvdGFsLzFlOTouMWZ9IEdCXG4iCiAgICAgICAgZiJSZW1haW5pbmc6IHtyZW1haW5pbm
-coKX1cbiIKICAgICAgICBmIm5naW54OiB7c3ZjKCduZ2lueCcpfVxuIgogICAgICAgIGYicGhwe
-1BIUF9WRVJ9LWZwbToge3N2YyhmJ3BocHtQSFBfVkVSfS1mcG0nKX1cbiIKICAgICAgICBmIkZ
-CIEJvdDoge2ZiX3N0YXR1cygpfVxuIgogICAgICAgIGYiVEcgQm90OiDwn5OiIgogICAgKQoKT
-UFJTl9LQiA9IHsiaW5saW5lX2tleWJvYXJkIjogWwogICAgW3sidGV4dCI6ICLZhNit2KfZhNi
-5IiwgImNhbGxiYWNrX2RhdGEiOiAic3RhdHVzIn0sIHsidGV4dCI6ICLZhNmF2YTZgdiqIiwgI
-mNhbGxiYWNrX2RhdGEiOiAiZmlsZXMifV0sCiAgICBbeyJ0ZXh0IjogItmE2LnZhdmE2YrYqtm
-FIiwgImNhbGxiYWNrX2RhdGEiOiAicHJvY3MifSwgeyJ0ZXh0IjogIkxvZ3MiLCAiY2FsbGJhY
-2tfZGF0YSI6ICJsb2dzIn1dLAogICAgW3sidGV4dCI6ICLZhdmD2K8g2KrYtNiy2YrZhCIsICJj
-YWxsYmFja19kYXRhIjogInJlc3RhcnRfZmIifSwgeyJ0ZXh0IjogIlNoZWxsIiwgImNhbGxiYW
-NrX2RhdGEiOiAic2hlbGwifV0sCiAgICBbeyJ0ZXh0IjogItmE2YjZgdi3IiwgImNhbGxiYWNr
-X2RhdGEiOiAidGltZSJ9XSwKXX0KCmFzeW5jIGRlZiBoYW5kbGVfbWVzc2FnZShjbGllbnQsIG
-1zZyk6CiAgICBjaGF0X2lkID0gbXNnWyJjaGF0Il1bImlkIl0KICAgIHVpZCAgICAgPSBtc2cu
-Z2V0KCJmcm9tIiwge30pLmdldCgiaWQiLCAwKQogICAgaWYgdWlkICE9IEFETUFOX0lEOgogICA
-gICAgIGF3YWl0IHNlbmQoY2xpZW50LCBjaGF0X2lkLCAi2LrZitmYINmF25jYsdmHIikKICAgI
-CAgICByZXR1cm4KICAgIGlmICJkb2N1bWVudCIgaW4gbXNnOgogICAgICAgIGRvYyAgICAgID0g
-bXNnWyJkb2N1bWVudCJdCiAgICAgICAgZmlsZW5hbWUgPSBvcy5wYXRoLmJhc2VuYW1lKGRvYy
-5nZXQoImZpbGVfbmFtZSIsICJ1cGxvYWQuYmluIikpCiAgICAgICAgZGVzdCAgICAgPSBvcy5wY
-XRoLmV4cGFuZHVzZXIoZiJ+L3tmaWxlbmFtZX0iKQogICAgICAgIHIgICAgICAgID0gYXdhaXQ
-gdGcoY2xpZW50LCAiZ2V0RmlsZSIsIGZpbGVfaWQ9ZG9jWyJmaWxlX2lkIl0pCiAgICAgICAgZ
-nAgICAgICAgPSByWyJyZXN1bHQiXVsiZmlsZV9wYXRoIl0KICAgICAgICB1cmwgICAgICAgPSBm
-Imh0dHBzOi8vYXBpLnRlbGVncmFtLm9yZy9maWxlL2JvdHtUT0tFTn0ve2ZwfSIKICAgICAgI
-CAgYXN5bmMgd2l0aCBjbGllbnQuc3RyZWFtKCJHRVQiLCB1cmwpIGFzIHN0OgogICAgICAgICA
-gICB3aXRoIG9wZW4oZGVzdCwgIndiIikgYXMgZjoKICAgICAgICAgICAgICAgIGFzeW5jIGZvci
-BjaHVuayBpbiBzdC5haXRlcl9ieXRlcygpOgogICAgICAgICAgICAgICAgICAgIGYud3JpdGUoY
-2h1bmspCiAgICAgICAgYXdhaXQgc2VuZChjbGllbnQsIGNoYXRfaWQsIGYi2KrZhSDYsdmB2Kgg
-e2ZpbGVuYW1lfSIpCiAgICAgICAgcmV0dXJuCiAgICB0ZXh0ICA9IG1zZy5nZXQoInRleHQiLCI
-iKS5zdHJpcCgpCiAgICBwYXJ0cyA9IHRleHQuc3BsaXQoKQogICAgY21kICAgPSBwYXJ0c1swXS
-5sb3dlcigpIGlmIHBhcnRzIGVsc2UgIiIKICAgIGFyZ3MgID0gcGFydHNbMTpdCiAgICBpZiBjb
-WQgPT0gIi9zdGFydCI6CiAgICAgICAgYXdhaXQgc2VuZChjbGllbnQsIGNoYXRfaWQsICJTZW50
-aW5lbCBWUFMgQWRtaW4iLCByZXBseV9tYXJrdXA9TUFJTV9LQikKICAgIGVsaWYgY21kID09IC
-Ivc3RhdHVzIjoKICAgICAgICBhd2FpdCBzZW5kKGNsaWVudCwgY2hhdF9pZCwgc2VydmVyX2luZ
-m8oKSkKICAgIGVsaWYgY21kID09ICIvZmlsZXMiOgogICAgICAgIGF3YWl0IHNlbmQoY2xpZW50
-LCBjaGF0X2lkLCBydW5fY21kKGYibHMgLWxoIHthcmdzWzBdIGlmIGFyZ3MgZWxzZSAnfid9Ii
-kpCiAgICBlbGlmIGNtZCA9PSAiL2dldCI6CiAgICAgICAgaWYgbm90IGFyZ3M6CiAgICAgICAgI
-CAgIGF3YWl0IHNlbmQoY2xpZW50LCBjaGF0X2lkLCAi2KfYs9iq2K62YlG6IC9nZXQg2K/Zhdi
-w2KciKTsgcmV0dXJuCiAgICAgICAgcGF0aCA9IG9zLnBhdGguZXhwYW5kdXNlcihhcmdzWzBdKQ
-ogICAgICAgIGlmIG5vdCBvcy5wYXRoLmlzZmlsZShwYXRoKToKICAgICAgICAgICAgYXdhaXQgc
-2VuZChjbGllbnQsIGNoYXRfaWQsIGYi2LrZitmYINmF2YjYrNmI2K86IHtwYXRofSIpOyByZXR1
-cm4KICAgICAgICBpZiBvcy5wYXRoLmdldHNpemUocGF0aCkgPiA1MCoxMDI0KjEwMjQ6CiAgICA
-gICAgICAgIGF3YWl0IHNlbmQoY2xpZW50LCBjaGF0X2lkLCAi2KfZhNmF2YTZgdiuINin2YPYq
-dixINmF2YYgNTBNQiIpOyByZXR1cm4KICAgICAgICB3aXRoIG9wZW4ocGF0aCwgInJiIikgYXMg
-ZjoKICAgICAgICAgICAgYXdhaXQgY2xpZW50LnBvc3QoZiJ7QVBJX0JBU0V9L3NlbmREb2N1bWV
-udCIsCiAgICAgICAgICAgICAgICBkYXRhPXsiY2hhdF9pZCI6IGNoYXRfaWR9LAogICAgICAgICA
-gICAgICAgZmlsZXM9eyJkb2N1bWVudCI6IChvcy5wYXRoLmJhc2VuYW1lKHBhdGgpLCBmKX0sCi
-AgICAgICAgICAgICAgICB0aW1lb3V0PTYwKQogICAgZWxpZiBjbWQgPT0gIi9ydW4iOgogICAgI
-CAgIGlmIG5vdCBhcmdzOgogICAgICAgICAgICBhd2FpdCBzZW5kKGNsaWVudCwgY2hhdF9pZCwg
-Itir2KfYs9iq2K42YlG6IC9ydW4gPNin2YXYsT4iKTsgcmV0dXJuCiAgICAgICAgYXdhaXQgc2V
-uZChjbGllbnQsIGNoYXRfaWQsIHJ1bl9jbWQoIiAiLmpvaW4oYXJncykpKQogICAgZWxpZiBjbW
-QgPT0gIi9sb2dzIjoKICAgICAgICBsb2dzID0gewogICAgICAgICAgICAidHVubmVsIjogIG9zLn
-BhdGguZXhwYW5kdXNlcigifi90dW5uZWwubG9nIiksCiAgICAgICAgICAgICJzdGFydHVwIjogb3
-MucGF0aC5leHBhbmR1c2VyKCJ+L2JvdF9zdGFydHVwLmxvZyIpLAogICAgICAgICAgICAidGciO
-iAgICAgIG9zLnBhdGguZXhwYW5kdXNlcigifi90Z19hZG1pbi5sb2ciKSwKICAgICAgICAgICAg
-Im5naW54IjogICAiL3Zhci9sb2cvbmdpbngvZXJyb3IubG9nIiwKICAgICAgICB9CiAgICAgICAg
-bmFtZSA9IGFyZ3NbMF0gaWYgYXJncyBlbHNlICJuZ2lueCIKICAgICAgICBhd2FpdCBzZW5kKGN
-saWVudCwgY2hhdF9pZCwgcnVuX2NtZChmInRhaWwgLTQwIHtsb2dzLmdldChuYW1lLGxvZ3NbJ2
-5naW54J10pfSIpKQogICAgZWxpZiBjbWQgPT0gIi9yZXN0YXJ0X2ZiIjoKICAgICAgICBhd2Fpd
-CBzZW5kKGNsaWVudCwgY2hhdF9pZCwgItmF2KrYsdmH2K8g2KfYudmi2KfYr9io2KfZhNiq2LTY
-stmK2YQiKQogICAgICAgIGF3YWl0IHNlbmQoY2xpZW50LCBjaGF0X2lkLCBydW5fY21kKGYic3V
-kbyBzeXN0ZW1jdGwgcmVzdGFydCBuZ2lueCBwaHB7UEHQX1ZFUn0tZnBtIikpCiAgICBlbHNlOg
-ogICAgICAgIGF3YWl0IHNlbmQoY2xpZW50LCBjaGF0X2lkLCAiL3N0YXJ0IC9zdGF0dXMgL2Zp
-bGVzIC9nZXQgL3J1biAvbG9ncyAvcmVzdGFydF9mYiIpCgphc3luYyBkZWYgaGFuZGxlX2NhbG
-xiYWNrKGNsaWVudCwgY2IpOgogICAgdWlkICAgICA9IGNiLmdldCgiZnJvbSIse30pLmdldCgiaW
-QiLDApCiAgICBjaGF0X2lkID0gY2JbIm1lc3NhZ2UiXVsiY2hhdCJdWyJpZCJdCiAgICBkYXRhI
-CAgID0gY2IuZ2V0KCJkYXRhIiwiIikKICAgIGF3YWl0IHRnKGNsaWVudCwgImFuc3dlckNhbGxi
-YWNrUXVlcnkiLCBjYWxsYmFja19xdWVyeV9pZD1jYlsiaWQiXSkKICAgIGlmIHVpZCAhPSBBRE
-1JTl9JRDogcmV0dXJuCiAgICBpZiBkYXRhID09ICJzdGF0dXMiOgogICAgICAgIGF3YWl0IHNlb
-mQoY2xpZW50LCBjaGF0X2lkLCBzZXJ2ZXJfaW5mbygpKQogICAgZWxpZiBkYXRhID09ICJmaWx
-lcyI6CiAgICAgICAgYXdhaXQgc2VuZChjbGllbnQsIGNoYXRfaWQsIHJ1bl9jbWQoImxzIC1saC
-B+IikpCiAgICBlbGlmIGRhdGEgPT0gInByb2NzIjoKICAgICAgICBhd2FpdCBzZW5kKGNsaWVud
-CwgY2hhdF9pZCwgcnVuX2NtZCgicHMgYXV4IC0tc29ydD0tJW1lbSB8IGhlYWQgLTE1IikpCiAg
-ICBlbGlmIGRhdGEgPT0gImxvZ3MiOgogICAgICAgIGF3YWl0IHNlbmQoY2xpZW50LCBjaGF0X2l
-kLCBydW5fY21kKCJ0YWlsIC0zMCAvdmFyL2xvZy9uZ2lueC9lcnJvci5sb2ciKSkKICAgIGVsaW
-YgZGF0YSA9PSAicmVzdGFydF9mYiI6CiAgICAgICAgYXdhaXQgc2VuZChjbGllbnQsIGNoYXRfa
-WQsIHJ1bl9jbWQoZiJzdWRvIHN5c3RlbWN0bCByZXN0YXJ0IG5naW54IHBocHtQSFBfVkVSfS1
-mcG0iKSkKICAgIGVsaWYgZGF0YSA9PSAic2hlbGwiOgogICAgICAgIGF3YWl0IHNlbmQoY2xpZW
-50LCBjaGF0X2lkLCAi2KfYsdiz2YQ6IC9ydW4gPNin2YXYsT4iKQogICAgZWxpZiBkYXRhID09I
-CJ0aW1lIjoKICAgICAgICB0b3RhbCA9IFNFU1NJT05fSE9VUlMgKiAzNjAwCiAgICAgICAgcGN0
-ICAgPSBtaW4oMTAwLCBpbnQoKHRpbWUudGltZSgpLVNUQVJUX1RTKC90b3RhbCoxMDApKQogICA
-gICAgIGJhciAgID0gIlgiKihwY3QvLzEwKSArICIuIiooMTAtcGN0Ly8xMCkKICAgICAgICBhd2
-FpdCBzZW5kKGNsaWVudCwgY2hhdF9pZCwgZiJ7YmFyfSB7cGN0fSUgLSDZhdiq2KjZgtmKOiB7
-cmVtYWluaW5nKCl9IikKCmFzeW5jIGRlZiBleHBpcnlfbG9vcChjbGllbnQpOgogICAgd2FybmVk
-XzE1ID0gd2FybmVkXzEgPSBGYWxzZQogICAgd2hpbGUgVHJ1ZToKICAgICAgICBhd2FpdCBhc3lu
-Y2lvLnNsZWVwKDYwKQogICAgICAgIHJlbWFpbiA9IFNFU1NJT05fSE9VUlMqMzYwMCAtICh0aW1l
-LnRpbWUoKS1TVEFSVF9UUykKICAgICAgICBpZiA4NDAgPD0gcmVtYWluIDw9IDk2MCBhbmQgbm90
-IHdhcm5lZF8xNToKICAgICAgICAgICAgYXdhaXQgc2VuZChjbGllbnQsIEFETUlOX0lELCBmItiq
-2K3Yb9mK2LM6IDE1INiv2YLZitmC2Klg2KkgLSB7cmVtYWluaW5nKCl9IikKICAgICAgICAgICAg
-d2FybmVkXzE1ID0gVHJ1ZQogICAgICAgIGlmIHJlbWFpbiA8PSA2MCBhbmQgbm90IHdhcm5lZF8
-xOgogICAgICAgICAgICBhd2FpdCBzZW5kKGNsaWVudCwgQURNSU5fSUQsICLZhNmF2KzZhNiz2Kk
-g2LnZhNmHINmI2LTZgCDYp9mE2KfZhtiqZN2YN2KfiCIpCiAgICAgICAgICAgIHdhcm5lZF8xID0
-gVHJ1ZQoKYXN5bmMgZGVmIHBvbGxfbG9vcChjbGllbnQpOgogICAgb2Zmc2V0ID0gMAogICAgd2h
-pbGUgVHJ1ZToKICAgICAgICB0cnk6CiAgICAgICAgICAgIHIgPSBhd2FpdCB0ZyhjbGllbnQsICJn
-ZXRVcGRhdGVzIiwgb2Zmc2V0PW9mZnNldCwgdGltZW91dD0zMCwKICAgICAgICAgICAgICAgIGFs
-bG93ZWRfdXBkYXRlcz1bIm1lc3NhZ2UiLCJjYWxsYmFja19xdWVyeSJdKQogICAgICAgICAgICBm
-b3IgdXBkIGluIHIuZ2V0KCJyZXN1bHQiLFtdKToKICAgICAgICAgICAgICAgIG9mZnNldCA9IHVw
-ZFsidXBkYXRlX2lkIl0gKyAxCiAgICAgICAgICAgICAgICBpZiAibWVzc2FnZSIgaW4gdXBkOgog
-ICAgICAgICAgICAgICAgICAgIGFzeW5jaW8uY3JlYXRlX3Rhc2soaGFuZGxlX21lc3NhZ2UoY2xp
-ZW50LCB1cGRbIm1lc3NhZ2UiXSkpCiAgICAgICAgICAgICAgICBlbGlmICJjYWxsYmFja19xdWVy
-eSIgaW4gdXBkOgogICAgICAgICAgICAgICAgICAgIGFzeW5jaW8uY3JlYXRlX3Rhc2soaGFuZGxl
-X2NhbGxiYWNrKGNsaWVudCwgdXBkWyJjYWxsYmFja19xdWVyeSJdKSkKICAgICAgICBleGNlcHQ
-gKGh0dHB4LlJlYWRUaW1lb3V0LCBodHRweC5Db25uZWN0RXJyb3IpOgogICAgICAgICAgICBhd2F
-pdCBhc3luY2lvLnNsZWVwKDIpCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBlOgogICAgICA
-gICAgICBwcmludChmInBvbGwgZXJyb3I6IHtlfSIpCiAgICAgICAgICAgIGF3YWl0IGFzeW5jaW8u
-c2xlZXAoNSkKCmFzeW5jIGRlZiBtYWluKCk6CiAgICBhc3luYyB3aXRoIGh0dHB4LkFzeW5jQ2x
-pZW50KCkgYXMgY2xpZW50OgogICAgICAgIGF3YWl0IHNlbmQoY2xpZW50LCBBRE1JTl9JRCwKIC
-AgICAgICAgICAgZiJTZW50aW5lbCBWUFMg2KzYp9i02LlcbntzZXJ2ZXJfaW5mbygpfVxu2KfYq
-9iq2KggL3N0YXJ0IiwKICAgICAgICAgICAgcmVwbHlfbWFya3VwPU1BSU5fS0IpCiAgICAgICAgY
-XdhaXQgYXN5bmNpby5nYXRoZXIocG9sbF9sb29wKGNsaWVudCksIGV4cGlyeV9sb29wKGNsaWVud
-CkpCgppZiBfX25hbWVfXyA9PSAiX19tYWluX18iOgogICAgYXN5bmNpby5ydW4obWFpbigpKQo=
-B64EOF
-          base64 -d /tmp/bot_b64.txt > ~/tg_admin_bot.py
-          python3 -m py_compile ~/tg_admin_bot.py
-          echo "Bot syntax OK — $(wc -l < ~/tg_admin_bot.py) lines"
-
-      - name: Start ngrok Tunnel
-        run: |
-          set -e
-          nohup ngrok tcp 22 --log=/tmp/ngrok.log --log-format=json --log-level=info \
-            > /tmp/ngrok_stdout.log 2>&1 &
-          echo $! > /tmp/ngrok.pid
-          READY=0
-          for i in $(seq 1 30); do
-            sleep 2
-            CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-              http://127.0.0.1:4040/api/tunnels 2>/dev/null || echo "000")
-            if [ "$CODE" = "200" ]; then
-              COUNT=$(curl -s http://127.0.0.1:4040/api/tunnels | jq '.tunnels | length')
-              if [ "$COUNT" -gt 0 ]; then READY=1; echo "Tunnel ready ($i)"; break; fi
-            fi
-            echo "Attempt $i/30 — $CODE"
-          done
-          if [ "$READY" -ne 1 ]; then cat /tmp/ngrok_stdout.log; exit 1; fi
-          PUBLIC_URL=$(curl -s http://127.0.0.1:4040/api/tunnels \
-            | jq -r '.tunnels[] | select(.proto=="tcp") | .public_url' | head -1)
-          ADDRESS=${PUBLIC_URL#tcp://}
-          echo "${ADDRESS%:*} ${ADDRESS##*:}" > /tmp/conn.txt
-          echo "╔══════════════════════════════════╗"
-          echo "║ Host: ${ADDRESS%:*}"
-          echo "║ Port: ${ADDRESS##*:}"
-          echo "╚══════════════════════════════════╝"
-
-      - name: Run Telegram Bot + Heartbeat
+      # ══════════════════════════════════════════
+      # 7 — Telegram Admin Bot
+      # ══════════════════════════════════════════
+      - name: Launch Telegram Admin Bot
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
-          SESSION_HOURS: ${{ github.event.inputs.session_hours || '6' }}
-          PHP_VER: ${{ env.PHP_VER }}
+          TG_ADMIN_ID:  ${{ secrets.TG_ADMIN_ID }}
         run: |
-          set -e
-          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_ADMIN_ID" ]; then
-            echo "ERROR: Telegram secrets missing"; exit 1
-          fi
-          read HOST PORT < /tmp/conn.txt
-          echo "SSH: root@$HOST -p $PORT"
+          cat > ~/tg_admin_bot.py << 'PYEOF'
+          import os, sys, asyncio, subprocess, psutil, time, glob
+          from datetime import datetime, timezone
+          from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+          from telegram.ext import (
+              Application, CommandHandler, MessageHandler,
+              CallbackQueryHandler, ContextTypes, filters
+          )
+
+          TOKEN    = os.environ['TG_BOT_TOKEN']
+          ADMIN_ID = int(os.environ['TG_ADMIN_ID'])
+          START_TS = time.time()
+          SESSION_HOURS = int(os.environ.get('SESSION_HOURS', '6'))
+
+          # ── Auth decorator ──────────────────────────────
+          def admin_only(func):
+              async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+                  uid = update.effective_user.id if update.effective_user else 0
+                  if uid != ADMIN_ID:
+                      await update.effective_message.reply_text("⛔ غير مصرح")
+                      return
+                  return await func(update, ctx)
+              return wrapper
+
+          # ── Helpers ─────────────────────────────────────
+          def run_cmd(cmd: str) -> str:
+              try:
+                  r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
+                  out = (r.stdout + r.stderr).strip()
+                  return out[:3800] if out else "(لا يوجد output)"
+              except subprocess.TimeoutExpired:
+                  return "⏱ انتهى الوقت (15s)"
+              except Exception as e:
+                  return f"خطأ: {e}"
+
+          def service_status(name: str) -> str:
+              r = subprocess.run(
+                  ['systemctl', 'is-active', name],
+                  capture_output=True, text=True
+              )
+              return "🟢" if r.stdout.strip() == 'active' else "🔴"
+
+          def fb_bot_status() -> str:
+              r = subprocess.run(
+                  'curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/bot_djezzy.php',
+                  shell=True, capture_output=True, text=True
+              )
+              code = r.stdout.strip()
+              return "🟢 يعمل" if code in ('200', '405') else f"🔴 HTTP {code}"
+
+          def time_remaining() -> str:
+              elapsed  = time.time() - START_TS
+              total    = SESSION_HOURS * 3600
+              remain   = max(0, total - elapsed)
+              h, m     = divmod(int(remain), 3600)
+              m, s     = divmod(m, 60)
+              return f"{h}h {m}m {s}s"
+
+          def server_info() -> str:
+              cpu   = psutil.cpu_percent(interval=1)
+              mem   = psutil.virtual_memory()
+              disk  = psutil.disk_usage('/')
+              boot  = datetime.fromtimestamp(psutil.boot_time()).strftime('%H:%M:%S')
+              return (
+                  f"🖥 *معلومات السيرفر*\n"
+                  f"━━━━━━━━━━━━━━━━━━\n"
+                  f"🔧 CPU: `{cpu}%`\n"
+                  f"💾 RAM: `{mem.used/1e9:.1f}GB / {mem.total/1e9:.1f}GB` ({mem.percent}%)\n"
+                  f"💿 Disk: `{disk.used/1e9:.1f}GB / {disk.total/1e9:.1f}GB` ({disk.percent}%)\n"
+                  f"⏰ Boot: `{boot}`\n"
+                  f"⏳ Remaining: `{time_remaining()}`\n"
+                  f"━━━━━━━━━━━━━━━━━━\n"
+                  f"📡 nginx:   {service_status('nginx')}\n"
+                  f"📡 php-fpm: {service_status('php8.3-fpm')}\n"
+                  f"📱 FB Bot:  {fb_bot_status()}\n"
+                  f"🤖 TG Bot:  🟢 يعمل\n"
+              )
+
+          # ── /start ──────────────────────────────────────
+          @admin_only
+          async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              kb = [
+                  [InlineKeyboardButton("📊 حالة السيرفر", callback_data="status"),
+                   InlineKeyboardButton("📁 الملفات",      callback_data="files")],
+                  [InlineKeyboardButton("📋 العمليات",     callback_data="procs"),
+                   InlineKeyboardButton("📜 Logs",          callback_data="logs")],
+                  [InlineKeyboardButton("🔄 أعد تشغيل FB", callback_data="restart_fb"),
+                   InlineKeyboardButton("⚡ أمر مباشر",    callback_data="shell")],
+                  [InlineKeyboardButton("⏳ الوقت المتبقي", callback_data="time")],
+              ]
+              await update.message.reply_text(
+                  "🛡 *Sentinel VPS Admin*\n\nاختر أمراً:",
+                  parse_mode='Markdown',
+                  reply_markup=InlineKeyboardMarkup(kb)
+              )
+
+          # ── /status ─────────────────────────────────────
+          @admin_only
+          async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              await update.message.reply_text(server_info(), parse_mode='Markdown')
+
+          # ── /files [path] ────────────────────────────────
+          @admin_only
+          async def cmd_files(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              path = ' '.join(ctx.args) if ctx.args else '~'
+              out  = run_cmd(f"ls -lh {path} 2>&1")
+              await update.message.reply_text(f"📁 `{path}`:\n```\n{out}\n```", parse_mode='Markdown')
+
+          # ── /get <file> — يرسل الملف ────────────────────
+          @admin_only
+          async def cmd_get(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              if not ctx.args:
+                  await update.message.reply_text("استخدام: /get <مسار الملف>"); return
+              path = os.path.expanduser(ctx.args[0])
+              if not os.path.exists(path):
+                  await update.message.reply_text(f"❌ الملف غير موجود: {path}"); return
+              if os.path.getsize(path) > 50 * 1024 * 1024:
+                  await update.message.reply_text("❌ الملف أكبر من 50MB"); return
+              with open(path, 'rb') as f:
+                  await update.message.reply_document(f, filename=os.path.basename(path))
+
+          # ── /run <cmd> — أمر مباشر ──────────────────────
+          @admin_only
+          async def cmd_run(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              if not ctx.args:
+                  await update.message.reply_text("استخدام: /run <أمر>"); return
+              cmd = ' '.join(ctx.args)
+              out = run_cmd(cmd)
+              await update.message.reply_text(f"```\n$ {cmd}\n{out}\n```", parse_mode='Markdown')
+
+          # ── /logs — آخر 50 سطر من الـ logs ─────────────
+          @admin_only
+          async def cmd_logs(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              logs = {
+                  'nginx_error':  '/var/log/nginx/error.log',
+                  'tunnel':       os.path.expanduser('~/tunnel.log'),
+                  'watchdog':     os.path.expanduser('~/watchdog.log'),
+                  'bot_startup':  os.path.expanduser('~/bot_startup.log'),
+              }
+              name = ctx.args[0] if ctx.args else 'tunnel'
+              path = logs.get(name, logs['tunnel'])
+              out  = run_cmd(f"tail -50 {path} 2>&1")
+              await update.message.reply_text(
+                  f"📜 *{name}*:\n```\n{out}\n```",
+                  parse_mode='Markdown'
+              )
+
+          # ── /restart_fb ──────────────────────────────────
+          @admin_only
+          async def cmd_restart_fb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              await update.message.reply_text("🔄 جاري إعادة تشغيل FB bot...")
+              out = run_cmd("sudo systemctl restart nginx php8.3-fpm 2>&1")
+              await update.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
+              status = fb_bot_status()
+              await update.message.reply_text(f"FB Bot: {status}")
+
+          # ── استقبال الملفات المرفوعة ──────────────────────
+          @admin_only
+          async def handle_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              doc  = update.message.document
+              name = doc.file_name
+              dest = os.path.expanduser(f"~/{name}")
+              file = await doc.get_file()
+              await file.download_to_drive(dest)
+              await update.message.reply_text(f"✅ تم رفع `{name}` إلى `{dest}`", parse_mode='Markdown')
+
+          # ── Callback buttons ─────────────────────────────
+          @admin_only
+          async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              q    = update.callback_query
+              data = q.data
+              await q.answer()
+
+              if data == "status":
+                  await q.message.reply_text(server_info(), parse_mode='Markdown')
+
+              elif data == "files":
+                  out = run_cmd("ls -lh ~ 2>&1")
+                  await q.message.reply_text(f"📁 Home:\n```\n{out}\n```", parse_mode='Markdown')
+
+              elif data == "procs":
+                  out = run_cmd("ps aux --sort=-%mem | head -15")
+                  await q.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
+
+              elif data == "logs":
+                  out = run_cmd("tail -30 ~/tunnel.log 2>&1")
+                  await q.message.reply_text(f"📜 Tunnel log:\n```\n{out}\n```", parse_mode='Markdown')
+
+              elif data == "restart_fb":
+                  out = run_cmd("sudo systemctl restart nginx php8.3-fpm 2>&1")
+                  await q.message.reply_text(f"🔄 Restarted:\n```\n{out}\n```", parse_mode='Markdown')
+
+              elif data == "shell":
+                  await q.message.reply_text(
+                      "⚡ أرسل الأمر مباشرة بـ:\n`/run <أمر>`",
+                      parse_mode='Markdown'
+                  )
+
+              elif data == "time":
+                  total   = SESSION_HOURS * 3600
+                  elapsed = time.time() - START_TS
+                  pct     = min(100, int(elapsed / total * 100))
+                  bar     = "█" * (pct // 10) + "░" * (10 - pct // 10)
+                  await q.message.reply_text(
+                      f"⏳ *الوقت المتبقي*\n"
+                      f"`{bar}` {pct}%\n"
+                      f"متبقي: `{time_remaining()}`",
+                      parse_mode='Markdown'
+                  )
+
+          # ── Warning قبل 15 دقيقة من الانتهاء ───────────
+          async def expiry_warning(ctx: ContextTypes.DEFAULT_TYPE):
+              total   = SESSION_HOURS * 3600
+              elapsed = time.time() - START_TS
+              remain  = total - elapsed
+              if 840 <= remain <= 960:   # ~15 دقيقة
+                  await ctx.bot.send_message(
+                      ADMIN_ID,
+                      f"⚠️ *تحذير:* الجلسة ستنتهي خلال 15 دقيقة!\n"
+                      f"متبقي: `{time_remaining()}`",
+                      parse_mode='Markdown'
+                  )
+              if remain <= 60:
+                  await ctx.bot.send_message(ADMIN_ID, "🔴 *الجلسة على وشك الانتهاء!*", parse_mode='Markdown')
+
+          # ── Main ─────────────────────────────────────────
+          async def main():
+              app = Application.builder().token(TOKEN).build()
+
+              app.add_handler(CommandHandler("start",      cmd_start))
+              app.add_handler(CommandHandler("status",     cmd_status))
+              app.add_handler(CommandHandler("files",      cmd_files))
+              app.add_handler(CommandHandler("get",        cmd_get))
+              app.add_handler(CommandHandler("run",        cmd_run))
+              app.add_handler(CommandHandler("logs",       cmd_logs))
+              app.add_handler(CommandHandler("restart_fb", cmd_restart_fb))
+              app.add_handler(CallbackQueryHandler(handle_callback))
+              app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
+
+              # Job: تحقق كل دقيقة من الوقت المتبقي
+              app.job_queue.run_repeating(expiry_warning, interval=60, first=60)
+
+              # رسالة البداية
+              await app.bot.send_message(
+                  ADMIN_ID,
+                  f"🛡 *Sentinel VPS جاهز*\n"
+                  f"━━━━━━━━━━━━━━━━━━\n"
+                  f"{server_info()}\n"
+                  f"اكتب /start للقائمة",
+                  parse_mode='Markdown'
+              )
+
+              await app.run_polling(drop_pending_updates=True)
+
+          if __name__ == '__main__':
+              asyncio.run(main())
+          PYEOF
+
+          echo "Telegram admin bot written"
+
+      # ══════════════════════════════════════════
+      # 8 — تشغيل ngrok + انتظار الـ Tunnel
+      # ══════════════════════════════════════════
+      - name: Start ngrok Tunnel
+        run: |
+          nohup ngrok tcp 22 \
+            --log=/tmp/ngrok.log \
+            --log-format=json \
+            --log-level=info \
+            > /tmp/ngrok_stdout.log 2>&1 &
+          echo $! > /tmp/ngrok.pid
+
+          echo "Waiting for ngrok API..."
+          for i in $(seq 1 30); do
+            sleep 2
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:4040/api/tunnels 2>/dev/null || echo "000")
+            if [ "$CODE" = "200" ]; then
+              COUNT=$(curl -s http://127.0.0.1:4040/api/tunnels | jq '.tunnels | length')
+              [ "$COUNT" -gt 0 ] && { echo "Tunnel ready (attempt $i)"; break; }
+            fi
+            echo "Attempt $i/30 — HTTP $CODE"
+          done
+
+          TUNNEL_JSON=$(curl -s http://127.0.0.1:4040/api/tunnels)
+          PUBLIC_URL=$(echo "$TUNNEL_JSON" | jq -r '.tunnels[0].public_url')
+          HOST=$(echo "$PUBLIC_URL" | sed 's|tcp://||' | cut -d: -f1)
+          PORT=$(echo "$PUBLIC_URL" | sed 's|tcp://||' | cut -d: -f2)
+
+          echo "HOST=$HOST" >> /tmp/conn.env
+          echo "PORT=$PORT" >> /tmp/conn.env
+
+          echo ""
+          echo "╔══════════════════════════════════════════════╗"
+          echo "║  ssh root@$HOST -p $PORT"
+          echo "║  Password: @Admin123"
+          echo "╚══════════════════════════════════════════════╝"
+
+      # ══════════════════════════════════════════
+      # 9 — تشغيل Telegram Bot + Heartbeat
+      # ══════════════════════════════════════════
+      - name: Run Telegram Bot + Session Heartbeat
+        env:
+          TG_BOT_TOKEN:   ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_ID:    ${{ secrets.TG_ADMIN_ID }}
+          SESSION_HOURS:  ${{ github.event.inputs.session_hours }}
+        run: |
+          source /tmp/conn.env
+
+          # شغّل Telegram admin bot في الخلفية
           nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
           TG_PID=$!
-          echo "TG PID: $TG_PID"
+          echo "Telegram bot PID: $TG_PID"
           sleep 5
-          cat ~/tg_admin.log || true
+
+          # Heartbeat loop
           DURATION_S=$(( SESSION_HOURS * 3600 ))
           ELAPSED=0
-          while [ "$ELAPSED" -lt "$DURATION_S" ]; do
+
+          while [ $ELAPSED -lt $DURATION_S ]; do
             sleep 60
             ELAPSED=$(( ELAPSED + 60 ))
-            REM_M=$(( (DURATION_S - ELAPSED) / 60 ))
+            REMAINING_M=$(( (DURATION_S - ELAPSED) / 60 ))
             LOAD=$(uptime | awk -F'load average:' '{print $2}' | xargs)
-            MEM=$(free -h | awk '/^Mem:/{printf "%s/%s",$3,$2}')
-            echo "[$(date '+%H:%M:%S')] ${REM_M}m | Load:${LOAD} | RAM:${MEM}"
-            NGROK_PID=$(cat /tmp/ngrok.pid 2>/dev/null || echo 0)
-            if ! kill -0 "$NGROK_PID" 2>/dev/null; then
+            MEM=$(free -h | awk '/^Mem:/{printf "%s/%s", $3, $2}')
+
+            echo "[$(date '+%H:%M:%S')] ${REMAINING_M}m left | Load: ${LOAD} | RAM: ${MEM}"
+
+            # أعد تشغيل ngrok لو مات
+            if ! kill -0 $(cat /tmp/ngrok.pid 2>/dev/null) 2>/dev/null; then
               echo "ngrok died — restarting..."
-              nohup ngrok tcp 22 --log=/tmp/ngrok.log --log-format=json \
-                > /tmp/ngrok_stdout.log 2>&1 &
+              nohup ngrok tcp 22 --log=/tmp/ngrok.log --log-format=json > /tmp/ngrok_stdout.log 2>&1 &
               echo $! > /tmp/ngrok.pid
-              sleep 10
+              sleep 8
             fi
-            if ! kill -0 "$TG_PID" 2>/dev/null; then
-              echo "TG died — restarting..."
-              nohup python3 ~/tg_admin_bot.py >> ~/tg_admin.log 2>&1 &
+
+            # أعد تشغيل TG bot لو مات
+            if ! kill -0 $TG_PID 2>/dev/null; then
+              echo "TG bot died — restarting..."
+              nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
               TG_PID=$!
             fi
           done
-          echo "Session complete."
