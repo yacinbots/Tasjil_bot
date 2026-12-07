@@ -58,8 +58,7 @@ jobs:
       - name: Install Python Packages
         run: |
           pip3 install -q --break-system-packages \
-            "python-telegram-bot[job-queue]==21.3" \
-            boto3 psutil requests
+            httpx boto3 psutil requests
 
       - name: Configure SSH
         env:
@@ -121,60 +120,52 @@ jobs:
           set -e
 
           python3 <<'PYEOF'
-          import boto3
-          import os
-          from botocore.client import Config
+import boto3
+import os
+from botocore.client import Config
 
-          required = [
-              'CF_R2_ACCESS_KEY_ID',
-              'CF_R2_SECRET_ACCESS_KEY',
-              'CF_R2_ENDPOINT',
-              'CF_R2_BUCKET'
-          ]
+required = [
+    'CF_R2_ACCESS_KEY_ID',
+    'CF_R2_SECRET_ACCESS_KEY',
+    'CF_R2_ENDPOINT',
+    'CF_R2_BUCKET'
+]
 
-          for key in required:
-              if not os.environ.get(key):
-                  raise RuntimeError(f'Missing environment variable: {key}')
+for key in required:
+    if not os.environ.get(key):
+        raise RuntimeError(f'Missing environment variable: {key}')
 
-          s3 = boto3.client(
-              's3',
-              endpoint_url=os.environ['CF_R2_ENDPOINT'],
-              aws_access_key_id=os.environ['CF_R2_ACCESS_KEY_ID'],
-              aws_secret_access_key=os.environ['CF_R2_SECRET_ACCESS_KEY'],
-              config=Config(signature_version='s3v4'),
-              region_name='auto'
-          )
+s3 = boto3.client(
+    's3',
+    endpoint_url=os.environ['CF_R2_ENDPOINT'],
+    aws_access_key_id=os.environ['CF_R2_ACCESS_KEY_ID'],
+    aws_secret_access_key=os.environ['CF_R2_SECRET_ACCESS_KEY'],
+    config=Config(signature_version='s3v4'),
+    region_name='auto'
+)
 
-          bucket = os.environ['CF_R2_BUCKET']
-          dest = os.path.expanduser('~')
+bucket = os.environ['CF_R2_BUCKET']
+dest   = os.path.expanduser('~')
 
-          print(f'Downloading from R2 bucket: {bucket}')
+print(f'Downloading from R2 bucket: {bucket}')
 
-          pages = s3.get_paginator('list_objects_v2').paginate(
-              Bucket=bucket
-          )
+pages = s3.get_paginator('list_objects_v2').paginate(Bucket=bucket)
+count = 0
 
-          count = 0
+for page in pages:
+    for obj in page.get('Contents', []):
+        key = obj['Key']
+        if key.endswith('/') or obj['Size'] == 0:
+            continue
+        local = os.path.join(dest, os.path.basename(key))
+        s3.download_file(bucket, key, local)
+        print(f'OK: {key} -> {local}')
+        count += 1
 
-          for page in pages:
-              for obj in page.get('Contents', []):
-                  key = obj['Key']
-
-                  if key.endswith('/') or obj['Size'] == 0:
-                      continue
-
-                  local = os.path.join(dest, os.path.basename(key))
-
-                  s3.download_file(bucket, key, local)
-
-                  print(f'OK: {key} -> {local}')
-                  count += 1
-
-          print(f'Total downloaded: {count} files')
-
-          if count == 0:
-              print('WARNING: No files found in bucket')
-          PYEOF
+print(f'Total downloaded: {count} files')
+if count == 0:
+    print('WARNING: No files found in bucket')
+PYEOF
 
           echo "=== Downloaded Files ==="
           ls -lh ~
@@ -191,7 +182,6 @@ jobs:
           fi
 
           chmod +x ~/run_fb_bot.sh
-
           bash ~/run_fb_bot.sh
 
           echo "Facebook bot launched"
@@ -199,251 +189,293 @@ jobs:
       - name: Write Telegram Bot
         run: |
           cat > ~/tg_admin_bot.py <<'PYBOT'
-          import os
-          import time
-          import subprocess
-          import psutil
+import os
+import time
+import asyncio
+import subprocess
+import psutil
+import httpx
 
-          from functools import wraps
-          from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-          from telegram.ext import (
-              Application,
-              CommandHandler,
-              MessageHandler,
-              CallbackQueryHandler,
-              ContextTypes,
-              filters
-          )
+TOKEN         = os.environ['TG_BOT_TOKEN']
+ADMIN_ID      = int(os.environ['TG_ADMIN_ID'])
+SESSION_HOURS = int(os.environ.get('SESSION_HOURS', '6'))
+PHP_VER       = os.environ.get('PHP_VER', '8.3')
+START_TS      = time.time()
+API_BASE      = f"https://api.telegram.org/bot{TOKEN}"
 
-          TOKEN         = os.environ['TG_BOT_TOKEN']
-          ADMIN_ID      = int(os.environ['TG_ADMIN_ID'])
-          SESSION_HOURS = int(os.environ.get('SESSION_HOURS', '6'))
-          START_TS      = time.time()
+# ── Telegram API calls ────────────────────────────────────────────────────────
 
-          # ── auth decorator ──────────────────────────────────────────────
-          def admin_only(func):
-              @wraps(func)
-              async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-                  uid = update.effective_user.id if update.effective_user else 0
-                  if uid != ADMIN_ID:
-                      if update.effective_message:
-                          await update.effective_message.reply_text('غير مصرح')
-                      return
-                  return await func(update, ctx)
-              return wrapper
+async def tg(client: httpx.AsyncClient, method: str, **kwargs) -> dict:
+    r = await client.post(f"{API_BASE}/{method}", json=kwargs, timeout=10)
+    return r.json()
 
-          # ── helpers ─────────────────────────────────────────────────────
-          def run_cmd(cmd: str) -> str:
-              try:
-                  r = subprocess.run(
-                      cmd, shell=True, capture_output=True,
-                      text=True, timeout=15
-                  )
-                  out = (r.stdout + r.stderr).strip()
-                  return out[:3800] if out else '(لا يوجد output)'
-              except subprocess.TimeoutExpired:
-                  return 'Timeout 15s'
-              except Exception as e:
-                  return f'خطأ: {e}'
+async def send(client: httpx.AsyncClient, chat_id: int, text: str, reply_markup=None):
+    payload = dict(chat_id=chat_id, text=text[:4096])
+    if reply_markup:
+        payload['reply_markup'] = reply_markup
+    await tg(client, 'sendMessage', **payload)
 
-          def svc(name: str) -> str:
-              r = subprocess.run(
-                  ['systemctl', 'is-active', name],
-                  capture_output=True, text=True
-              )
-              return '🟢' if r.stdout.strip() == 'active' else '🔴'
+async def answer_cb(client: httpx.AsyncClient, callback_query_id: str):
+    await tg(client, 'answerCallbackQuery', callback_query_id=callback_query_id)
 
-          def fb_status() -> str:
-              cmd = ('curl -s -o /dev/null -w "%{http_code}" '
-                     'http://localhost:8080/bot_djezzy.php')
-              r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-              code = r.stdout.strip()
-              return '🟢 يعمل' if code in ('200', '405') else f'🔴 HTTP {code}'
+# ── System helpers ────────────────────────────────────────────────────────────
 
-          def remaining() -> str:
-              seconds = max(0, SESSION_HOURS * 3600 - (time.time() - START_TS))
-              h, rem  = divmod(int(seconds), 3600)
-              m, s    = divmod(rem, 60)
-              return f'{h}h {m}m {s}s'
+def run_cmd(cmd: str) -> str:
+    try:
+        r = subprocess.run(
+            cmd, shell=True, capture_output=True, text=True, timeout=15
+        )
+        out = (r.stdout + r.stderr).strip()
+        return out[:3800] if out else '(لا يوجد output)'
+    except subprocess.TimeoutExpired:
+        return 'Timeout 15s'
+    except Exception as e:
+        return f'خطأ: {e}'
 
-          def server_info() -> str:
-              cpu  = psutil.cpu_percent(interval=1)
-              mem  = psutil.virtual_memory()
-              disk = psutil.disk_usage('/')
-              php  = os.environ.get('PHP_VER', '?')
-              return (
-                  f'معلومات السيرفر\n'
-                  f'CPU: {cpu}%\n'
-                  f'RAM: {mem.used/1e9:.1f} / {mem.total/1e9:.1f} GB ({mem.percent}%)\n'
-                  f'Disk: {disk.used/1e9:.1f} / {disk.total/1e9:.1f} GB\n'
-                  f'Remaining: {remaining()}\n'
-                  f'nginx: {svc("nginx")}\n'
-                  f'php{php}-fpm: {svc(f"php{php}-fpm")}\n'
-                  f'FB Bot: {fb_status()}\n'
-                  f'TG Bot: 🟢\n'
-              )
+def svc(name: str) -> str:
+    r = subprocess.run(
+        ['systemctl', 'is-active', name],
+        capture_output=True, text=True
+    )
+    return '🟢' if r.stdout.strip() == 'active' else '🔴'
 
-          # ── keyboard ─────────────────────────────────────────────────────
-          MAIN_KB = InlineKeyboardMarkup([
-              [
-                  InlineKeyboardButton('الحالة',    callback_data='status'),
-                  InlineKeyboardButton('الملفات',   callback_data='files'),
-              ],
-              [
-                  InlineKeyboardButton('العمليات',  callback_data='procs'),
-                  InlineKeyboardButton('Logs',       callback_data='logs'),
-              ],
-              [
-                  InlineKeyboardButton('اعد تشغيل', callback_data='restart_fb'),
-                  InlineKeyboardButton('Shell',      callback_data='shell'),
-              ],
-              [
-                  InlineKeyboardButton('الوقت',     callback_data='time'),
-              ],
-          ])
+def fb_status() -> str:
+    r = subprocess.run(
+        'curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/bot_djezzy.php',
+        shell=True, capture_output=True, text=True
+    )
+    code = r.stdout.strip()
+    return '🟢 يعمل' if code in ('200', '405') else f'🔴 HTTP {code}'
 
-          # ── command handlers ─────────────────────────────────────────────
-          @admin_only
-          async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              await update.message.reply_text('Sentinel VPS Admin', reply_markup=MAIN_KB)
+def remaining() -> str:
+    s = max(0, SESSION_HOURS * 3600 - (time.time() - START_TS))
+    h, rem = divmod(int(s), 3600)
+    m, s   = divmod(rem, 60)
+    return f'{h}h {m}m {s}s'
 
-          @admin_only
-          async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              await update.message.reply_text(server_info())
+def server_info() -> str:
+    cpu  = psutil.cpu_percent(interval=1)
+    mem  = psutil.virtual_memory()
+    disk = psutil.disk_usage('/')
+    return (
+        f'معلومات السيرفر\n'
+        f'CPU: {cpu}%\n'
+        f'RAM: {mem.used/1e9:.1f} / {mem.total/1e9:.1f} GB ({mem.percent}%)\n'
+        f'Disk: {disk.used/1e9:.1f} / {disk.total/1e9:.1f} GB\n'
+        f'Remaining: {remaining()}\n'
+        f'nginx: {svc("nginx")}\n'
+        f'php{PHP_VER}-fpm: {svc(f"php{PHP_VER}-fpm")}\n'
+        f'FB Bot: {fb_status()}\n'
+        f'TG Bot: 🟢'
+    )
 
-          @admin_only
-          async def cmd_files(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              path = ' '.join(ctx.args) if ctx.args else '~'
-              await update.message.reply_text(run_cmd(f'ls -lh {path}'))
+# ── Inline keyboard ───────────────────────────────────────────────────────────
 
-          @admin_only
-          async def cmd_get(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              if not ctx.args:
-                  await update.message.reply_text('استخدام: /get <مسار>')
-                  return
-              path = os.path.expanduser(ctx.args[0])
-              if not os.path.isfile(path):
-                  await update.message.reply_text(f'الملف غير موجود: {path}')
-                  return
-              if os.path.getsize(path) > 50 * 1024 * 1024:
-                  await update.message.reply_text('الملف أكبر من 50MB')
-                  return
-              with open(path, 'rb') as f:
-                  await update.message.reply_document(f, filename=os.path.basename(path))
+MAIN_KB = {
+    "inline_keyboard": [
+        [
+            {"text": "الحالة",    "callback_data": "status"},
+            {"text": "الملفات",   "callback_data": "files"},
+        ],
+        [
+            {"text": "العمليات",  "callback_data": "procs"},
+            {"text": "Logs",      "callback_data": "logs"},
+        ],
+        [
+            {"text": "اعد تشغيل","callback_data": "restart_fb"},
+            {"text": "Shell",     "callback_data": "shell"},
+        ],
+        [
+            {"text": "الوقت",    "callback_data": "time"},
+        ],
+    ]
+}
 
-          @admin_only
-          async def cmd_run(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              if not ctx.args:
-                  await update.message.reply_text('استخدام: /run <أمر>')
-                  return
-              await update.message.reply_text(run_cmd(' '.join(ctx.args)))
+# ── Update handlers ───────────────────────────────────────────────────────────
 
-          @admin_only
-          async def cmd_logs(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              logs = {
-                  'tunnel':  os.path.expanduser('~/tunnel.log'),
-                  'startup': os.path.expanduser('~/bot_startup.log'),
-                  'tg':      os.path.expanduser('~/tg_admin.log'),
-                  'nginx':   '/var/log/nginx/error.log',
-              }
-              name = ctx.args[0] if ctx.args else 'nginx'
-              path = logs.get(name, logs['nginx'])
-              await update.message.reply_text(run_cmd(f'tail -40 {path}'))
+async def handle_message(client: httpx.AsyncClient, msg: dict):
+    chat_id = msg['chat']['id']
+    user_id = msg.get('from', {}).get('id', 0)
 
-          @admin_only
-          async def cmd_restart_fb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              php = os.environ.get('PHP_VER', '8.3')
-              await update.message.reply_text('جاري إعادة التشغيل...')
-              out = run_cmd(f'sudo systemctl restart nginx php{php}-fpm')
-              await update.message.reply_text(out)
+    if user_id != ADMIN_ID:
+        await send(client, chat_id, 'غير مصرح')
+        return
 
-          @admin_only
-          async def handle_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              doc = update.message.document
-              if not doc:
-                  return
-              filename = os.path.basename(doc.file_name or 'upload.bin')
-              dest = os.path.expanduser(f'~/{filename}')
-              f = await doc.get_file()
-              await f.download_to_drive(dest)
-              await update.message.reply_text(f'تم رفع {filename}')
+    # document upload
+    if 'document' in msg:
+        doc      = msg['document']
+        file_id  = doc['file_id']
+        filename = os.path.basename(doc.get('file_name', 'upload.bin'))
+        dest     = os.path.expanduser(f'~/{filename}')
 
-          # ── callback handler ─────────────────────────────────────────────
-          @admin_only
-          async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              q = update.callback_query
-              await q.answer()
-              d = q.data
+        r = await tg(client, 'getFile', file_id=file_id)
+        file_path = r['result']['file_path']
+        url       = f"https://api.telegram.org/file/bot{TOKEN}/{file_path}"
 
-              if d == 'status':
-                  await q.message.reply_text(server_info())
-              elif d == 'files':
-                  await q.message.reply_text(run_cmd('ls -lh ~'))
-              elif d == 'procs':
-                  await q.message.reply_text(run_cmd('ps aux --sort=-%mem | head -15'))
-              elif d == 'logs':
-                  await q.message.reply_text(run_cmd('tail -30 /var/log/nginx/error.log'))
-              elif d == 'restart_fb':
-                  php = os.environ.get('PHP_VER', '8.3')
-                  await q.message.reply_text(
-                      run_cmd(f'sudo systemctl restart nginx php{php}-fpm')
-                  )
-              elif d == 'shell':
-                  await q.message.reply_text('ارسل: /run <أمر>')
-              elif d == 'time':
-                  total = SESSION_HOURS * 3600
-                  pct   = min(100, int((time.time() - START_TS) / total * 100))
-                  bar   = 'X' * (pct // 10) + '.' * (10 - pct // 10)
-                  await q.message.reply_text(f'{bar} {pct}% - متبقي: {remaining()}')
+        async with client.stream('GET', url) as stream:
+            with open(dest, 'wb') as f:
+                async for chunk in stream.aiter_bytes():
+                    f.write(chunk)
 
-          # ── job: expiry warning ──────────────────────────────────────────
-          async def expiry_check(ctx: ContextTypes.DEFAULT_TYPE):
-              remain = SESSION_HOURS * 3600 - (time.time() - START_TS)
-              if 840 <= remain <= 960:
-                  await ctx.bot.send_message(
-                      ADMIN_ID,
-                      f'تحذير: الجلسة تنتهي خلال 15 دقيقة - {remaining()}'
-                  )
-              elif remain <= 60:
-                  await ctx.bot.send_message(ADMIN_ID, 'الجلسة على وشك الانتهاء!')
+        await send(client, chat_id, f'تم رفع {filename}')
+        return
 
-          # ── post_init ────────────────────────────────────────────────────
-          async def post_init(app: Application) -> None:
-              await app.bot.send_message(
-                  ADMIN_ID,
-                  f'Sentinel VPS جاهز\n{server_info()}\nاكتب /start'
-              )
+    text = msg.get('text', '').strip()
+    if not text:
+        return
 
-          # ── main ─────────────────────────────────────────────────────────
-          def main():
-              app = (
-                  Application.builder()
-                  .token(TOKEN)
-                  .post_init(post_init)
-                  .build()
-              )
+    parts = text.split()
+    cmd   = parts[0].lower()
+    args  = parts[1:]
 
-              for cmd, fn in [
-                  ('start',      cmd_start),
-                  ('status',     cmd_status),
-                  ('files',      cmd_files),
-                  ('get',        cmd_get),
-                  ('run',        cmd_run),
-                  ('logs',       cmd_logs),
-                  ('restart_fb', cmd_restart_fb),
-              ]:
-                  app.add_handler(CommandHandler(cmd, fn))
+    if cmd == '/start':
+        await send(client, chat_id, 'Sentinel VPS Admin', reply_markup=MAIN_KB)
 
-              app.add_handler(CallbackQueryHandler(handle_callback))
-              app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
+    elif cmd == '/status':
+        await send(client, chat_id, server_info())
 
-              app.job_queue.run_repeating(expiry_check, interval=60, first=60)
+    elif cmd == '/files':
+        path = args[0] if args else '~'
+        await send(client, chat_id, run_cmd(f'ls -lh {path}'))
 
-              app.run_polling(drop_pending_updates=True)
+    elif cmd == '/get':
+        if not args:
+            await send(client, chat_id, 'استخدام: /get <مسار>')
+            return
+        path = os.path.expanduser(args[0])
+        if not os.path.isfile(path):
+            await send(client, chat_id, f'الملف غير موجود: {path}')
+            return
+        if os.path.getsize(path) > 50 * 1024 * 1024:
+            await send(client, chat_id, 'الملف أكبر من 50MB')
+            return
+        r = await tg(client, 'getMe')  # warmup
+        with open(path, 'rb') as f:
+            files = {'document': (os.path.basename(path), f)}
+            await client.post(
+                f"{API_BASE}/sendDocument",
+                data={'chat_id': chat_id},
+                files=files,
+                timeout=60
+            )
 
-          if __name__ == '__main__':
-              main()
-          PYBOT
+    elif cmd == '/run':
+        if not args:
+            await send(client, chat_id, 'استخدام: /run <أمر>')
+            return
+        await send(client, chat_id, run_cmd(' '.join(args)))
+
+    elif cmd == '/logs':
+        log_map = {
+            'tunnel':  os.path.expanduser('~/tunnel.log'),
+            'startup': os.path.expanduser('~/bot_startup.log'),
+            'tg':      os.path.expanduser('~/tg_admin.log'),
+            'nginx':   '/var/log/nginx/error.log',
+        }
+        name = args[0] if args else 'nginx'
+        path = log_map.get(name, log_map['nginx'])
+        await send(client, chat_id, run_cmd(f'tail -40 {path}'))
+
+    elif cmd == '/restart_fb':
+        await send(client, chat_id, 'جاري إعادة التشغيل...')
+        out = run_cmd(f'sudo systemctl restart nginx php{PHP_VER}-fpm')
+        await send(client, chat_id, out)
+
+    else:
+        await send(client, chat_id, 'أوامر متاحة:\n/start /status /files /get /run /logs /restart_fb')
+
+
+async def handle_callback(client: httpx.AsyncClient, cb: dict):
+    user_id = cb.get('from', {}).get('id', 0)
+    chat_id = cb['message']['chat']['id']
+    data    = cb.get('data', '')
+
+    await answer_cb(client, cb['id'])
+
+    if user_id != ADMIN_ID:
+        return
+
+    if data == 'status':
+        await send(client, chat_id, server_info())
+
+    elif data == 'files':
+        await send(client, chat_id, run_cmd('ls -lh ~'))
+
+    elif data == 'procs':
+        await send(client, chat_id, run_cmd('ps aux --sort=-%mem | head -15'))
+
+    elif data == 'logs':
+        await send(client, chat_id, run_cmd('tail -30 /var/log/nginx/error.log'))
+
+    elif data == 'restart_fb':
+        out = run_cmd(f'sudo systemctl restart nginx php{PHP_VER}-fpm')
+        await send(client, chat_id, out)
+
+    elif data == 'shell':
+        await send(client, chat_id, 'ارسل: /run <أمر>')
+
+    elif data == 'time':
+        total = SESSION_HOURS * 3600
+        pct   = min(100, int((time.time() - START_TS) / total * 100))
+        bar   = 'X' * (pct // 10) + '.' * (10 - pct // 10)
+        await send(client, chat_id, f'{bar} {pct}% - متبقي: {remaining()}')
+
+# ── Expiry warnings ───────────────────────────────────────────────────────────
+
+async def expiry_loop(client: httpx.AsyncClient):
+    warned_15 = False
+    warned_1  = False
+    while True:
+        await asyncio.sleep(60)
+        remain = SESSION_HOURS * 3600 - (time.time() - START_TS)
+        if 840 <= remain <= 960 and not warned_15:
+            await send(client, ADMIN_ID,
+                       f'تحذير: الجلسة تنتهي خلال 15 دقيقة - {remaining()}')
+            warned_15 = True
+        if remain <= 60 and not warned_1:
+            await send(client, ADMIN_ID, 'الجلسة على وشك الانتهاء!')
+            warned_1 = True
+
+# ── Long-polling loop ─────────────────────────────────────────────────────────
+
+async def poll_loop(client: httpx.AsyncClient):
+    offset = 0
+    while True:
+        try:
+            r = await tg(
+                client, 'getUpdates',
+                offset=offset,
+                timeout=30,
+                allowed_updates=['message', 'callback_query']
+            )
+            updates = r.get('result', [])
+            for upd in updates:
+                offset = upd['update_id'] + 1
+                if 'message' in upd:
+                    asyncio.create_task(handle_message(client, upd['message']))
+                elif 'callback_query' in upd:
+                    asyncio.create_task(handle_callback(client, upd['callback_query']))
+        except (httpx.ReadTimeout, httpx.ConnectError):
+            await asyncio.sleep(2)
+        except Exception as e:
+            print(f'poll error: {e}')
+            await asyncio.sleep(5)
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+async def main():
+    async with httpx.AsyncClient() as client:
+        await send(client, ADMIN_ID,
+                   f'Sentinel VPS جاهز\n{server_info()}\nاكتب /start',
+                   reply_markup=MAIN_KB)
+        await asyncio.gather(
+            poll_loop(client),
+            expiry_loop(client),
+        )
+
+if __name__ == '__main__':
+    asyncio.run(main())
+PYBOT
 
           python3 -m py_compile ~/tg_admin_bot.py
           echo "Telegram Bot syntax OK"
