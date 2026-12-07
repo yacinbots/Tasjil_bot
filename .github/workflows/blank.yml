@@ -25,36 +25,25 @@ jobs:
           echo "OS:    $(lsb_release -d | cut -f2)"
           echo "========================================"
 
-      # ══════════════════════════════════════════
-      # PHP — PPA يدعم كل نسخة Ubuntu تلقائياً
-      # ══════════════════════════════════════════
       - name: Add PHP PPA & Install Packages
         run: |
           sudo add-apt-repository ppa:ondrej/php -y
           sudo apt-get update -qq
-
           PHP_VER=$(apt-cache search --names-only 'php[0-9]+\.[0-9]+-fpm' \
             | grep -oP 'php\K[0-9]+\.[0-9]+(?=-fpm)' \
             | sort -V | tail -1)
-
           echo "Detected PHP version: $PHP_VER"
           echo "PHP_VER=$PHP_VER" >> $GITHUB_ENV
-
           sudo apt-get install -y -qq \
             curl wget git vim nano htop \
             openssh-server tmux screen \
             net-tools jq unzip sqlite3 \
             nginx \
-            php${PHP_VER} \
-            php${PHP_VER}-fpm \
-            php${PHP_VER}-sqlite3 \
-            php${PHP_VER}-curl \
-            php${PHP_VER}-mbstring \
-            php${PHP_VER}-xml \
-            php${PHP_VER}-apcu \
+            php${PHP_VER} php${PHP_VER}-fpm php${PHP_VER}-sqlite3 \
+            php${PHP_VER}-curl php${PHP_VER}-mbstring \
+            php${PHP_VER}-xml php${PHP_VER}-apcu \
             python3 python3-pip python3-venv \
             build-essential
-
           php -v
 
       - name: Install Python Packages
@@ -67,13 +56,11 @@ jobs:
         run: |
           sudo mkdir -p /var/run/sshd
           echo "root:VPS@Sentinel2024!" | sudo chpasswd
-
           sudo tee /etc/ssh/sshd_config.d/vps.conf > /dev/null <<'EOF'
           PermitRootLogin yes
           PasswordAuthentication yes
           PubkeyAuthentication yes
           EOF
-
           sudo systemctl restart ssh
           echo "SSH: $(sudo systemctl is-active ssh)"
 
@@ -90,9 +77,6 @@ jobs:
           ngrok config add-authtoken "$NGROK_AUTH_TOKEN"
           echo "ngrok $(ngrok version) — OK"
 
-      # ══════════════════════════════════════════
-      # R2 Download — مصحح (يتخطى الـ folders)
-      # ══════════════════════════════════════════
       - name: Download Files from R2
         env:
           CF_R2_ACCESS_KEY_ID:     ${{ secrets.CF_R2_ACCESS_KEY_ID }}
@@ -100,7 +84,7 @@ jobs:
           CF_R2_ENDPOINT:          ${{ secrets.CF_R2_ENDPOINT }}
           CF_R2_BUCKET:            ${{ secrets.CF_R2_BUCKET }}
         run: |
-          python3 << 'PYEOF'
+          python3 -c "
           import boto3, os
           from botocore.client import Config
 
@@ -115,30 +99,24 @@ jobs:
 
           bucket = os.environ['CF_R2_BUCKET']
           dest   = os.path.expanduser('~')
-          print(f"Downloading from R2 bucket: {bucket}")
+          print(f'Downloading from R2 bucket: {bucket}')
 
           pages = s3.get_paginator('list_objects_v2').paginate(Bucket=bucket)
           count = 0
           for page in pages:
               for obj in page.get('Contents', []):
                   key = obj['Key']
-                  # تخطى الـ folders
                   if key.endswith('/') or obj['Size'] == 0:
-                      print(f"  ⏭ skip folder: {key}")
+                      print(f'  skip: {key}')
                       continue
                   local = os.path.join(dest, os.path.basename(key))
                   s3.download_file(bucket, key, local)
-                  print(f"  ✓ {key} ({obj['Size']/1024:.1f} KB) → {local}")
+                  print(f'  ok {key} -> {local}')
                   count += 1
-          print(f"Total: {count} files downloaded")
-          PYEOF
+          print(f'Total: {count} files')
+          "
+          ls -lh ~ || true
 
-          echo "--- Files in home ---"
-          ls -lh ~/bot_djezzy.php ~/bot_config.json ~/run_fb_bot.sh ~/tele_bot_v1.py 2>/dev/null || true
-
-      # ══════════════════════════════════════════
-      # Facebook Bot
-      # ══════════════════════════════════════════
       - name: Run Facebook Bot
         run: |
           chmod +x ~/run_fb_bot.sh
@@ -146,15 +124,11 @@ jobs:
           bash ~/run_fb_bot.sh
           echo "Facebook bot launched"
 
-      # ══════════════════════════════════════════
-      # Telegram Admin Bot Script
-      # ══════════════════════════════════════════
-      - name: Write Telegram Admin Bot
+      - name: Write Telegram Bot to file
         run: |
-          cat > ~/tg_admin_bot.py << 'PYEOF'
-          import os, asyncio, subprocess, time
-          import psutil
-          from datetime import datetime
+          python3 - << 'PYEOF'
+          script = r"""
+          import os, asyncio, subprocess, time, psutil
           from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
           from telegram.ext import (
               Application, CommandHandler, MessageHandler,
@@ -170,21 +144,18 @@ jobs:
               async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                   uid = update.effective_user.id if update.effective_user else 0
                   if uid != ADMIN_ID:
-                      await update.effective_message.reply_text("⛔ غير مصرح")
+                      await update.effective_message.reply_text("غير مصرح")
                       return
                   return await func(update, ctx)
               return wrapper
 
-          def run_cmd(cmd: str) -> str:
+          def run_cmd(cmd):
               try:
-                  r = subprocess.run(
-                      cmd, shell=True, capture_output=True,
-                      text=True, timeout=15
-                  )
+                  r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
                   out = (r.stdout + r.stderr).strip()
                   return out[:3800] if out else "(لا يوجد output)"
               except subprocess.TimeoutExpired:
-                  return "⏱ Timeout (15s)"
+                  return "Timeout 15s"
               except Exception as e:
                   return f"خطأ: {e}"
 
@@ -195,8 +166,7 @@ jobs:
           def fb_status():
               r = subprocess.run(
                   'curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/bot_djezzy.php',
-                  shell=True, capture_output=True, text=True
-              )
+                  shell=True, capture_output=True, text=True)
               return "🟢 يعمل" if r.stdout.strip() in ('200','405') else f"🔴 HTTP {r.stdout.strip()}"
 
           def remaining():
@@ -210,184 +180,141 @@ jobs:
               disk = psutil.disk_usage('/')
               php  = os.environ.get('PHP_VER','?')
               return (
-                  f"🖥 *معلومات السيرفر*\n"
-                  f"━━━━━━━━━━━━━━━━\n"
-                  f"🔧 CPU: `{cpu}%`\n"
-                  f"💾 RAM: `{mem.used/1e9:.1f}` / `{mem.total/1e9:.1f}` GB ({mem.percent}%)\n"
-                  f"💿 Disk: `{disk.used/1e9:.1f}` / `{disk.total/1e9:.1f}` GB\n"
-                  f"⏳ Remaining: `{remaining()}`\n"
-                  f"━━━━━━━━━━━━━━━━\n"
-                  f"nginx:    {svc('nginx')}\n"
+                  f"*معلومات السيرفر*\n"
+                  f"CPU: `{cpu}%`\n"
+                  f"RAM: `{mem.used/1e9:.1f}` / `{mem.total/1e9:.1f}` GB ({mem.percent}%)\n"
+                  f"Disk: `{disk.used/1e9:.1f}` / `{disk.total/1e9:.1f}` GB\n"
+                  f"Remaining: `{remaining()}`\n"
+                  f"nginx: {svc('nginx')}\n"
                   f"php{php}-fpm: {svc(f'php{php}-fpm')}\n"
-                  f"FB Bot:   {fb_status()}\n"
-                  f"TG Bot:   🟢 يعمل\n"
+                  f"FB Bot: {fb_status()}\n"
+                  f"TG Bot: 🟢\n"
               )
 
           MAIN_KB = InlineKeyboardMarkup([
-              [InlineKeyboardButton("📊 الحالة",      callback_data="status"),
-               InlineKeyboardButton("📁 الملفات",    callback_data="files")],
-              [InlineKeyboardButton("📋 العمليات",   callback_data="procs"),
-               InlineKeyboardButton("📜 Logs",        callback_data="logs")],
-              [InlineKeyboardButton("🔄 أعد تشغيل", callback_data="restart_fb"),
-               InlineKeyboardButton("⚡ Shell",       callback_data="shell")],
-              [InlineKeyboardButton("⏳ الوقت",       callback_data="time")],
+              [InlineKeyboardButton("الحالة",    callback_data="status"),
+               InlineKeyboardButton("الملفات",  callback_data="files")],
+              [InlineKeyboardButton("العمليات", callback_data="procs"),
+               InlineKeyboardButton("Logs",      callback_data="logs")],
+              [InlineKeyboardButton("اعد تشغيل",callback_data="restart_fb"),
+               InlineKeyboardButton("Shell",     callback_data="shell")],
+              [InlineKeyboardButton("الوقت",     callback_data="time")],
           ])
 
           @admin_only
-          async def cmd_start(u: Update, ctx):
-              await u.message.reply_text(
-                  "🛡 *Sentinel VPS Admin*\nاختر أمراً:",
-                  parse_mode='Markdown', reply_markup=MAIN_KB
-              )
+          async def cmd_start(u, ctx):
+              await u.message.reply_text("Sentinel VPS Admin\nاختر امرا:", reply_markup=MAIN_KB)
 
           @admin_only
-          async def cmd_status(u: Update, ctx):
+          async def cmd_status(u, ctx):
               await u.message.reply_text(server_info(), parse_mode='Markdown')
 
           @admin_only
-          async def cmd_files(u: Update, ctx):
+          async def cmd_files(u, ctx):
               path = ' '.join(ctx.args) if ctx.args else '~'
-              await u.message.reply_text(
-                  f"📁 `{path}`:\n```\n{run_cmd(f'ls -lh {path} 2>&1')}\n```",
-                  parse_mode='Markdown'
-              )
+              await u.message.reply_text(f"```\n{run_cmd(f'ls -lh {path}')}\n```", parse_mode='Markdown')
 
           @admin_only
-          async def cmd_get(u: Update, ctx):
+          async def cmd_get(u, ctx):
               if not ctx.args:
                   await u.message.reply_text("استخدام: /get <مسار>"); return
               path = os.path.expanduser(ctx.args[0])
               if not os.path.exists(path):
-                  await u.message.reply_text(f"❌ غير موجود: {path}"); return
+                  await u.message.reply_text(f"غير موجود: {path}"); return
               if os.path.getsize(path) > 50*1024*1024:
-                  await u.message.reply_text("❌ الملف > 50MB"); return
+                  await u.message.reply_text("الملف اكبر من 50MB"); return
               with open(path,'rb') as f:
                   await u.message.reply_document(f, filename=os.path.basename(path))
 
           @admin_only
-          async def cmd_run(u: Update, ctx):
+          async def cmd_run(u, ctx):
               if not ctx.args:
-                  await u.message.reply_text("استخدام: /run <أمر>"); return
-              cmd = ' '.join(ctx.args)
-              await u.message.reply_text(
-                  f"```\n$ {cmd}\n{run_cmd(cmd)}\n```", parse_mode='Markdown'
-              )
+                  await u.message.reply_text("استخدام: /run <امر>"); return
+              await u.message.reply_text(f"```\n{run_cmd(' '.join(ctx.args))}\n```", parse_mode='Markdown')
 
           @admin_only
-          async def cmd_logs(u: Update, ctx):
+          async def cmd_logs(u, ctx):
               logs = {
-                  'tunnel':   os.path.expanduser('~/tunnel.log'),
-                  'watchdog': os.path.expanduser('~/watchdog.log'),
-                  'startup':  os.path.expanduser('~/bot_startup.log'),
-                  'tg':       os.path.expanduser('~/tg_admin.log'),
-                  'nginx':    '/var/log/nginx/error.log',
+                  'tunnel':  os.path.expanduser('~/tunnel.log'),
+                  'startup': os.path.expanduser('~/bot_startup.log'),
+                  'tg':      os.path.expanduser('~/tg_admin.log'),
+                  'nginx':   '/var/log/nginx/error.log',
               }
-              name = ctx.args[0] if ctx.args else 'tunnel'
-              path = logs.get(name, logs['tunnel'])
-              out  = run_cmd(f"tail -40 {path} 2>&1")
-              await u.message.reply_text(
-                  f"📜 *{name}*:\n```\n{out}\n```", parse_mode='Markdown'
-              )
+              name = ctx.args[0] if ctx.args else 'nginx'
+              path = logs.get(name, logs['nginx'])
+              await u.message.reply_text(f"```\n{run_cmd(f'tail -40 {path}')}\n```", parse_mode='Markdown')
 
           @admin_only
-          async def cmd_restart_fb(u: Update, ctx):
+          async def cmd_restart_fb(u, ctx):
               php = os.environ.get('PHP_VER','8.3')
-              await u.message.reply_text("🔄 جاري إعادة التشغيل...")
-              out = run_cmd(f"sudo systemctl restart nginx php{php}-fpm 2>&1")
+              await u.message.reply_text("جاري اعادة التشغيل...")
+              out = run_cmd(f"sudo systemctl restart nginx php{php}-fpm")
               await u.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
-              await u.message.reply_text(f"FB: {fb_status()}")
 
           @admin_only
-          async def handle_file(u: Update, ctx):
+          async def handle_file(u, ctx):
               doc  = u.message.document
               dest = os.path.expanduser(f"~/{doc.file_name}")
               f    = await doc.get_file()
               await f.download_to_drive(dest)
-              await u.message.reply_text(
-                  f"✅ رُفع `{doc.file_name}` → `{dest}`", parse_mode='Markdown'
-              )
+              await u.message.reply_text(f"تم رفع {doc.file_name}")
 
           @admin_only
-          async def handle_callback(u: Update, ctx):
+          async def handle_callback(u, ctx):
               q = u.callback_query; await q.answer()
               d = q.data
-
               if d == "status":
                   await q.message.reply_text(server_info(), parse_mode='Markdown')
               elif d == "files":
-                  await q.message.reply_text(
-                      f"```\n{run_cmd('ls -lh ~')}\n```", parse_mode='Markdown'
-                  )
+                  await q.message.reply_text(f"```\n{run_cmd('ls -lh ~')}\n```", parse_mode='Markdown')
               elif d == "procs":
-                  await q.message.reply_text(
-                      f"```\n{run_cmd('ps aux --sort=-%mem | head -15')}\n```",
-                      parse_mode='Markdown'
-                  )
+                  await q.message.reply_text(f"```\n{run_cmd('ps aux --sort=-%mem | head -15')}\n```", parse_mode='Markdown')
               elif d == "logs":
-                  await q.message.reply_text(
-                      f"```\n{run_cmd('tail -30 ~/tunnel.log 2>&1')}\n```",
-                      parse_mode='Markdown'
-                  )
+                  await q.message.reply_text(f"```\n{run_cmd('tail -30 /var/log/nginx/error.log')}\n```", parse_mode='Markdown')
               elif d == "restart_fb":
                   php = os.environ.get('PHP_VER','8.3')
-                  out = run_cmd(f"sudo systemctl restart nginx php{php}-fpm 2>&1")
+                  out = run_cmd(f"sudo systemctl restart nginx php{php}-fpm")
                   await q.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
               elif d == "shell":
-                  await q.message.reply_text("⚡ أرسل: `/run <أمر>`", parse_mode='Markdown')
+                  await q.message.reply_text("ارسل: /run <امر>")
               elif d == "time":
                   total = SESSION_HOURS*3600
                   pct   = min(100, int((time.time()-START_TS)/total*100))
-                  bar   = "█"*(pct//10) + "░"*(10-pct//10)
-                  await q.message.reply_text(
-                      f"⏳ `{bar}` {pct}%\nمتبقي: `{remaining()}`",
-                      parse_mode='Markdown'
-                  )
+                  bar   = "X"*(pct//10) + "."*(10-pct//10)
+                  await q.message.reply_text(f"`{bar}` {pct}%\nمتبقي: `{remaining()}`", parse_mode='Markdown')
 
           async def expiry_check(ctx: ContextTypes.DEFAULT_TYPE):
               remain = SESSION_HOURS*3600 - (time.time()-START_TS)
               if 840 <= remain <= 960:
-                  await ctx.bot.send_message(
-                      ADMIN_ID,
-                      f"⚠️ *تحذير:* الجلسة تنتهي خلال 15 دقيقة!\n`{remaining()}`",
-                      parse_mode='Markdown'
-                  )
+                  await ctx.bot.send_message(ADMIN_ID, f"تحذير: الجلسة تنتهي خلال 15 دقيقة\n`{remaining()}`", parse_mode='Markdown')
               elif remain <= 60:
-                  await ctx.bot.send_message(
-                      ADMIN_ID, "🔴 *الجلسة على وشك الانتهاء!*",
-                      parse_mode='Markdown'
-                  )
+                  await ctx.bot.send_message(ADMIN_ID, "الجلسة على وشك الانتهاء!")
 
           async def main():
               app = Application.builder().token(TOKEN).build()
               for cmd, fn in [
-                  ("start",      cmd_start),
-                  ("status",     cmd_status),
-                  ("files",      cmd_files),
-                  ("get",        cmd_get),
-                  ("run",        cmd_run),
-                  ("logs",       cmd_logs),
-                  ("restart_fb", cmd_restart_fb),
+                  ("start",cmd_start),("status",cmd_status),("files",cmd_files),
+                  ("get",cmd_get),("run",cmd_run),("logs",cmd_logs),
+                  ("restart_fb",cmd_restart_fb),
               ]:
                   app.add_handler(CommandHandler(cmd, fn))
               app.add_handler(CallbackQueryHandler(handle_callback))
               app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
               app.job_queue.run_repeating(expiry_check, interval=60, first=60)
-
-              await app.bot.send_message(
-                  ADMIN_ID,
-                  f"🛡 *Sentinel VPS جاهز*\n{server_info()}\nاكتب /start",
-                  parse_mode='Markdown'
-              )
+              await app.bot.send_message(ADMIN_ID, f"Sentinel VPS جاهز\n{server_info()}\nاكتب /start", parse_mode='Markdown')
               await app.run_polling(drop_pending_updates=True)
 
           if __name__ == '__main__':
               asyncio.run(main())
+          """
+          with open('/root/tg_admin_bot.py', 'w') as f:
+              f.write(script)
+          print("tg_admin_bot.py written OK")
           PYEOF
-          echo "Telegram bot script ready"
 
-      # ══════════════════════════════════════════
-      # ngrok Tunnel
-      # ══════════════════════════════════════════
+          ls -lh ~/tg_admin_bot.py
+          head -5 ~/tg_admin_bot.py
+
       - name: Start ngrok Tunnel
         run: |
           nohup ngrok tcp 22 \
@@ -419,9 +346,6 @@ jobs:
           echo "║  Password: VPS@Sentinel2024!"
           echo "╚══════════════════════════════════════════════╝"
 
-      # ══════════════════════════════════════════
-      # Telegram Bot + Heartbeat
-      # ══════════════════════════════════════════
       - name: Run Telegram Bot + Heartbeat
         env:
           TG_BOT_TOKEN:  ${{ secrets.TG_BOT_TOKEN }}
@@ -431,10 +355,13 @@ jobs:
         run: |
           read HOST PORT < /tmp/conn.txt
 
-          nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
+          nohup python3 /root/tg_admin_bot.py > /root/tg_admin.log 2>&1 &
           TG_PID=$!
           echo "Telegram bot PID: $TG_PID"
           sleep 5
+          echo "=== TG Bot Log ==="
+          cat /root/tg_admin.log
+          echo "=================="
 
           DURATION_S=$(( SESSION_HOURS * 3600 ))
           ELAPSED=0
@@ -447,17 +374,17 @@ jobs:
             MEM=$(free -h | awk '/^Mem:/{printf "%s/%s", $3, $2}')
             echo "[$(date '+%H:%M:%S')] ${REM_M}m left | Load:${LOAD} | RAM:${MEM}"
 
-            # Watchdog ngrok
             if ! kill -0 $(cat /tmp/ngrok.pid 2>/dev/null) 2>/dev/null; then
               echo "ngrok died — restarting..."
               nohup ngrok tcp 22 --log=/tmp/ngrok.log --log-format=json > /tmp/ngrok_stdout.log 2>&1 &
               echo $! > /tmp/ngrok.pid; sleep 8
             fi
 
-            # Watchdog TG bot
             if ! kill -0 $TG_PID 2>/dev/null; then
               echo "TG bot died — restarting..."
-              nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
+              nohup python3 /root/tg_admin_bot.py > /root/tg_admin.log 2>&1 &
               TG_PID=$!
+              sleep 3
+              cat /root/tg_admin.log
             fi
           done
