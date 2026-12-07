@@ -30,11 +30,9 @@ jobs:
       # ══════════════════════════════════════════
       - name: Add PHP PPA & Install Packages
         run: |
-          # Ondrej PPA — يدعم 22.04 / 24.04 / 26.04
           sudo add-apt-repository ppa:ondrej/php -y
           sudo apt-get update -qq
 
-          # اكتشف أعلى نسخة PHP متاحة
           PHP_VER=$(apt-cache search --names-only 'php[0-9]+\.[0-9]+-fpm' \
             | grep -oP 'php\K[0-9]+\.[0-9]+(?=-fpm)' \
             | sort -V | tail -1)
@@ -93,7 +91,7 @@ jobs:
           echo "ngrok $(ngrok version) — OK"
 
       # ══════════════════════════════════════════
-      # R2 Download
+      # R2 Download — مصحح (يتخطى الـ folders)
       # ══════════════════════════════════════════
       - name: Download Files from R2
         env:
@@ -123,7 +121,11 @@ jobs:
           count = 0
           for page in pages:
               for obj in page.get('Contents', []):
-                  key   = obj['Key']
+                  key = obj['Key']
+                  # تخطى الـ folders
+                  if key.endswith('/') or obj['Size'] == 0:
+                      print(f"  ⏭ skip folder: {key}")
+                      continue
                   local = os.path.join(dest, os.path.basename(key))
                   s3.download_file(bucket, key, local)
                   print(f"  ✓ {key} ({obj['Size']/1024:.1f} KB) → {local}")
@@ -131,7 +133,8 @@ jobs:
           print(f"Total: {count} files downloaded")
           PYEOF
 
-          ls -lh ~/bot_djezzy.php ~/bot_config.json ~/run_fb_bot.sh 2>/dev/null || true
+          echo "--- Files in home ---"
+          ls -lh ~/bot_djezzy.php ~/bot_config.json ~/run_fb_bot.sh ~/tele_bot_v1.py 2>/dev/null || true
 
       # ══════════════════════════════════════════
       # Facebook Bot
@@ -139,8 +142,6 @@ jobs:
       - name: Run Facebook Bot
         run: |
           chmod +x ~/run_fb_bot.sh
-
-          # run_fb_bot.sh يتوقع php-fpm socket — نمرر النسخة
           export PHP_VER=${{ env.PHP_VER }}
           bash ~/run_fb_bot.sh
           echo "Facebook bot launched"
@@ -187,7 +188,7 @@ jobs:
               except Exception as e:
                   return f"خطأ: {e}"
 
-          def svc(name): 
+          def svc(name):
               r = subprocess.run(['systemctl','is-active',name], capture_output=True, text=True)
               return "🟢" if r.stdout.strip()=='active' else "🔴"
 
@@ -275,11 +276,11 @@ jobs:
           @admin_only
           async def cmd_logs(u: Update, ctx):
               logs = {
-                  'tunnel':    os.path.expanduser('~/tunnel.log'),
-                  'watchdog':  os.path.expanduser('~/watchdog.log'),
-                  'startup':   os.path.expanduser('~/bot_startup.log'),
-                  'tg':        os.path.expanduser('~/tg_admin.log'),
-                  'nginx':     '/var/log/nginx/error.log',
+                  'tunnel':   os.path.expanduser('~/tunnel.log'),
+                  'watchdog': os.path.expanduser('~/watchdog.log'),
+                  'startup':  os.path.expanduser('~/bot_startup.log'),
+                  'tg':       os.path.expanduser('~/tg_admin.log'),
+                  'nginx':    '/var/log/nginx/error.log',
               }
               name = ctx.args[0] if ctx.args else 'tunnel'
               path = logs.get(name, logs['tunnel'])
@@ -351,14 +352,21 @@ jobs:
                       parse_mode='Markdown'
                   )
               elif remain <= 60:
-                  await ctx.bot.send_message(ADMIN_ID, "🔴 *الجلسة على وشك الانتهاء!*", parse_mode='Markdown')
+                  await ctx.bot.send_message(
+                      ADMIN_ID, "🔴 *الجلسة على وشك الانتهاء!*",
+                      parse_mode='Markdown'
+                  )
 
           async def main():
               app = Application.builder().token(TOKEN).build()
               for cmd, fn in [
-                  ("start",cmd_start),("status",cmd_status),("files",cmd_files),
-                  ("get",cmd_get),("run",cmd_run),("logs",cmd_logs),
-                  ("restart_fb",cmd_restart_fb),
+                  ("start",      cmd_start),
+                  ("status",     cmd_status),
+                  ("files",      cmd_files),
+                  ("get",        cmd_get),
+                  ("run",        cmd_run),
+                  ("logs",       cmd_logs),
+                  ("restart_fb", cmd_restart_fb),
               ]:
                   app.add_handler(CommandHandler(cmd, fn))
               app.add_handler(CallbackQueryHandler(handle_callback))
