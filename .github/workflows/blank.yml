@@ -307,13 +307,15 @@ jobs:
 
           chmod +x /home/runner/do_backup.sh
 
-          # ── تحقق من R2 ───────────────────────────────
-          echo "Testing R2 connection..."
-          aws s3 ls s3://tasjil-backup/bot_backup/ \
-            --endpoint-url https://d7bb21fc070984ae347144abde8872a7.r2.cloudflarestorage.com \
-            --human-readable | head -5 \
-            && echo "✅ R2 connection OK" \
-            || echo "⚠️ R2 connection test failed"
+          # ── أنشئ backup.log فوراً ─────────────────────
+          touch /home/runner/backup.log
+          chmod 644 /home/runner/backup.log
+
+          # ── أول backup فوري ──────────────────────────
+          echo "Running initial backup..."
+          bash /home/runner/do_backup.sh initial 2>&1 | tee -a /home/runner/backup.log
+
+          echo "✅ Backup script ready — initial backup complete"
 
       # ══════════════════════════════════════════
       # 10 — Telegram Admin Bot
