@@ -107,7 +107,7 @@ jobs:
           echo "ngrok $(ngrok version) — authenticated"
 
       # ══════════════════════════════════════════
-      # 6 — تحميل الملفات من Cloudflare R2 (boto3)
+      # 6 — تحميل الملفات من Cloudflare R2
       # ══════════════════════════════════════════
       - name: Download Files from R2
         env:
@@ -150,17 +150,14 @@ jobs:
                       continue
 
                   filename = posixpath.basename(key)
-
                   if not filename or filename in ('.', '..'):
                       print(f"  skip  {key}  (invalid name)")
                       continue
 
                   local = os.path.join(dest, filename)
                   print(f"  ↓  {key:<40}  {size/1024:>8.1f} KB  →  {filename}")
-
                   s3.download_file(bucket, key, local)
                   os.chmod(local, 0o755)
-
                   count       += 1
                   total_bytes += size
 
@@ -173,34 +170,38 @@ jobs:
           ls -lh /home/runner/ | grep -v '^total'
 
       # ══════════════════════════════════════════
-      # 7 — تشغيل tele_bot_v1.py (موجود من step 6)
+      # 7 — تشغيل tele_bot_v1.py
       # ══════════════════════════════════════════
       - name: Launch tele_bot_v1
         run: |
           BOT=/home/runner/tele_bot_v1.py
 
           if [ ! -f "$BOT" ]; then
-            echo "ERROR: tele_bot_v1.py not found — aborting"
+            echo "ERROR: tele_bot_v1.py not found"
             ls -lh /home/runner/
             exit 1
           fi
 
           chmod +x "$BOT"
 
-          # اقرأ env من env_tele_bot.json إن وُجد
-          if [ -f /home/runner/env_tele_bot.json ]; then
-            echo "Loading env from env_tele_bot.json"
-            export $(python3 -c "
-          import json, sys
-          d = json.load(open('/home/runner/env_tele_bot.json'))
-          for k,v in d.items():
-              print(f'{k}={v}')
-          " | xargs)
-          fi
+          # Python يقرأ env_tele_bot.json مباشرة — لا export لا xargs
+          nohup python3 - << 'PYEOF' > /home/runner/tele_bot.log 2>&1 &
+          import json, os, runpy
 
-          nohup python3 "$BOT" > /home/runner/tele_bot.log 2>&1 &
+          env_file = '/home/runner/env_tele_bot.json'
+          if os.path.exists(env_file):
+              with open(env_file) as f:
+                  data = json.load(f)
+              for k, v in data.items():
+                  os.environ[k] = v if isinstance(v, str) else json.dumps(v)
+              print(f"[env] loaded {len(data)} keys from env_tele_bot.json")
+          else:
+              print("[env] env_tele_bot.json not found — continuing without it")
+
+          runpy.run_path('/home/runner/tele_bot_v1.py', run_name='__main__')
+          PYEOF
+
           echo $! > /home/runner/tele_bot.pid
-
           sleep 4
 
           if kill -0 "$(cat /home/runner/tele_bot.pid)" 2>/dev/null; then
@@ -212,21 +213,20 @@ jobs:
           fi
 
       # ══════════════════════════════════════════
-      # 8 — تشغيل Facebook Bot (run_fb_bot.sh)
+      # 8 — تشغيل Facebook Bot
       # ══════════════════════════════════════════
       - name: Run Facebook Bot
         run: |
           if [ ! -f /home/runner/run_fb_bot.sh ]; then
             echo "ERROR: run_fb_bot.sh not found"; exit 1
           fi
-
           chmod +x /home/runner/run_fb_bot.sh
           export PHP_VER=${{ env.PHP_VER }}
           bash /home/runner/run_fb_bot.sh
           echo "Facebook bot launched"
 
       # ══════════════════════════════════════════
-      # 9 — كتابة سكريبت النسخ الاحتياطي
+      # 9 — سكريبت النسخ الاحتياطي
       # ══════════════════════════════════════════
       - name: Write R2 Backup Script
         env:
@@ -235,20 +235,17 @@ jobs:
         run: |
           cat > /home/runner/do_backup.sh << 'SHEOF'
           #!/usr/bin/env bash
-          # ── do_backup.sh — رفع ملفات /home/runner إلى R2 ──
           set -euo pipefail
 
           ENDPOINT="https://d7bb21fc070984ae347144abde8872a7.r2.cloudflarestorage.com"
           BUCKET="tasjil-backup"
           PREFIX="bot_backup"
           SRC="/home/runner"
-
           LABEL="${1:-auto}"
           TS=$(date '+%Y-%m-%d_%H-%M-%S')
 
           echo "[backup] $LABEL — $TS"
 
-          # الملفات المستهدفة فقط (لا نرفع logs أو pid أو مجلدات)
           FILES=(
             tele_bot_v1.py
             vps_manager_bot.py
@@ -262,33 +259,22 @@ jobs:
             r2_backup.sh
           )
 
-          OK=0
-          FAIL=0
-
+          OK=0; FAIL=0
           for f in "${FILES[@]}"; do
-            SRC_FILE="$SRC/$f"
-            if [ ! -f "$SRC_FILE" ]; then
-              echo "  skip  $f (not found)"
-              continue
-            fi
-            aws s3 cp "$SRC_FILE" \
-              "s3://$BUCKET/$PREFIX/$f" \
-              --endpoint-url "$ENDPOINT" \
-              --quiet \
+            [ ! -f "$SRC/$f" ] && { echo "  skip  $f"; continue; }
+            aws s3 cp "$SRC/$f" "s3://$BUCKET/$PREFIX/$f" \
+              --endpoint-url "$ENDPOINT" --quiet \
               && { echo "  ✓  $f"; (( OK++ )); } \
-              || { echo "  ✗  $f (upload failed)"; (( FAIL++ )); }
+              || { echo "  ✗  $f"; (( FAIL++ )); }
           done
 
-          echo "[backup] done — $OK uploaded, $FAIL failed — $TS"
+          echo "[backup] done — $OK ok, $FAIL fail — $TS"
           SHEOF
 
           chmod +x /home/runner/do_backup.sh
-
-          # اضبط credentials لـ aws cli
           aws configure set aws_access_key_id     "$CF_R2_ACCESS_KEY_ID"
           aws configure set aws_secret_access_key "$CF_R2_SECRET_ACCESS_KEY"
           aws configure set region                auto
-
           echo "Backup script ready"
 
       # ══════════════════════════════════════════
@@ -312,7 +298,6 @@ jobs:
           PHP_VER       = os.environ.get('PHP_VER', '8.3')
           START_TS      = time.time()
 
-          # ── Admin guard ─────────────────────────────────
           def admin_only(func):
               async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                   uid = update.effective_user.id if update.effective_user else 0
@@ -322,13 +307,9 @@ jobs:
                   return await func(update, ctx)
               return wrapper
 
-          # ── Shell runner ────────────────────────────────
           def run_cmd(cmd: str) -> str:
               try:
-                  r = subprocess.run(
-                      cmd, shell=True, capture_output=True,
-                      text=True, timeout=30
-                  )
+                  r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
                   out = (r.stdout + r.stderr).strip()
                   return out[:3800] if out else "(لا يوجد output)"
               except subprocess.TimeoutExpired:
@@ -336,19 +317,14 @@ jobs:
               except Exception as e:
                   return f"خطأ: {e}"
 
-          # ── Helpers ─────────────────────────────────────
           def svc(name) -> str:
-              r = subprocess.run(
-                  ['systemctl', 'is-active', name],
-                  capture_output=True, text=True
-              )
+              r = subprocess.run(['systemctl', 'is-active', name], capture_output=True, text=True)
               return "🟢" if r.stdout.strip() == 'active' else "🔴"
 
           def fb_status() -> str:
               r = subprocess.run(
                   'curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/bot_djezzy.php',
-                  shell=True, capture_output=True, text=True
-              )
+                  shell=True, capture_output=True, text=True)
               code = r.stdout.strip()
               return "🟢 يعمل" if code in ('200', '405') else f"🔴 HTTP {code}"
 
@@ -396,38 +372,34 @@ jobs:
                   region_name           = 'auto'
               )
 
-          # ── Keyboards ───────────────────────────────────
           MAIN_KB = InlineKeyboardMarkup([
-              [InlineKeyboardButton("📊 الحالة",              callback_data="status"),
-               InlineKeyboardButton("📁 الملفات",            callback_data="files")],
-              [InlineKeyboardButton("📋 العمليات",           callback_data="procs"),
-               InlineKeyboardButton("📜 Logs",                callback_data="logs")],
-              [InlineKeyboardButton("🔄 أعد تشغيل FB",       callback_data="restart_fb"),
-               InlineKeyboardButton("☁️ R2 Sync",            callback_data="r2sync")],
-              [InlineKeyboardButton("🤖 أعد تشغيل TeleBot",  callback_data="restart_tele"),
-               InlineKeyboardButton("💾 نسخ احتياطي الآن",   callback_data="backup_now")],
-              [InlineKeyboardButton("⚡ Shell hint",          callback_data="shell"),
-               InlineKeyboardButton("⏳ الوقت",              callback_data="time")],
+              [InlineKeyboardButton("📊 الحالة",             callback_data="status"),
+               InlineKeyboardButton("📁 الملفات",           callback_data="files")],
+              [InlineKeyboardButton("📋 العمليات",          callback_data="procs"),
+               InlineKeyboardButton("📜 Logs",               callback_data="logs")],
+              [InlineKeyboardButton("🔄 أعد تشغيل FB",      callback_data="restart_fb"),
+               InlineKeyboardButton("☁️ R2 Sync",           callback_data="r2sync")],
+              [InlineKeyboardButton("🤖 أعد تشغيل TeleBot", callback_data="restart_tele"),
+               InlineKeyboardButton("💾 نسخ احتياطي الآن",  callback_data="backup_now")],
+              [InlineKeyboardButton("⚡ Shell hint",         callback_data="shell"),
+               InlineKeyboardButton("⏳ الوقت",             callback_data="time")],
           ])
 
           LOGS_KB = InlineKeyboardMarkup([
-              [InlineKeyboardButton("tunnel",    callback_data="log_tunnel"),
-               InlineKeyboardButton("watchdog",  callback_data="log_watchdog")],
-              [InlineKeyboardButton("startup",   callback_data="log_startup"),
-               InlineKeyboardButton("nginx",     callback_data="log_nginx")],
-              [InlineKeyboardButton("tg bot",    callback_data="log_tg"),
-               InlineKeyboardButton("tele bot",  callback_data="log_tele")],
-              [InlineKeyboardButton("backup",    callback_data="log_backup")],
+              [InlineKeyboardButton("tunnel",   callback_data="log_tunnel"),
+               InlineKeyboardButton("watchdog", callback_data="log_watchdog")],
+              [InlineKeyboardButton("startup",  callback_data="log_startup"),
+               InlineKeyboardButton("nginx",    callback_data="log_nginx")],
+              [InlineKeyboardButton("tg bot",   callback_data="log_tg"),
+               InlineKeyboardButton("tele bot", callback_data="log_tele")],
+              [InlineKeyboardButton("backup",   callback_data="log_backup")],
           ])
 
-          # ── Commands ────────────────────────────────────
           @admin_only
           async def cmd_start(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               await u.message.reply_text(
                   "🛡 *Sentinel VPS Admin*\nاختر أمراً:",
-                  parse_mode='Markdown',
-                  reply_markup=MAIN_KB
-              )
+                  parse_mode='Markdown', reply_markup=MAIN_KB)
 
           @admin_only
           async def cmd_status(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -437,37 +409,27 @@ jobs:
           async def cmd_files(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               path = ' '.join(ctx.args) if ctx.args else '/home/runner'
               out  = run_cmd(f"ls -lh {path} 2>&1")
-              await u.message.reply_text(
-                  f"📁 `{path}`:\n```\n{out}\n```",
-                  parse_mode='Markdown'
-              )
+              await u.message.reply_text(f"📁 `{path}`:\n```\n{out}\n```", parse_mode='Markdown')
 
           @admin_only
           async def cmd_get(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               if not ctx.args:
-                  await u.message.reply_text("استخدام: /get <مسار الملف>")
-                  return
-              path = os.path.expanduser(ctx.args[0])
+                  await u.message.reply_text("استخدام: /get <مسار الملف>"); return
+              path = ctx.args[0]
               if not os.path.exists(path):
-                  await u.message.reply_text(f"❌ غير موجود: `{path}`", parse_mode='Markdown')
-                  return
+                  await u.message.reply_text(f"❌ غير موجود: `{path}`", parse_mode='Markdown'); return
               if os.path.getsize(path) > 50 * 1024 * 1024:
-                  await u.message.reply_text("❌ الملف أكبر من 50MB")
-                  return
+                  await u.message.reply_text("❌ الملف أكبر من 50MB"); return
               with open(path, 'rb') as f:
                   await u.message.reply_document(f, filename=os.path.basename(path))
 
           @admin_only
           async def cmd_run(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               if not ctx.args:
-                  await u.message.reply_text("استخدام: /run <أمر>")
-                  return
+                  await u.message.reply_text("استخدام: /run <أمر>"); return
               cmd = ' '.join(ctx.args)
               out = run_cmd(cmd)
-              await u.message.reply_text(
-                  f"```\n$ {cmd}\n{out}\n```",
-                  parse_mode='Markdown'
-              )
+              await u.message.reply_text(f"```\n$ {cmd}\n{out}\n```", parse_mode='Markdown')
 
           @admin_only
           async def cmd_logs(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -486,7 +448,6 @@ jobs:
               out = run_cmd("bash /home/runner/do_backup.sh manual 2>&1")
               await u.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
 
-          # ── استقبال ملف مرفوع ───────────────────────────
           @admin_only
           async def handle_file(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               doc  = u.message.document
@@ -495,11 +456,8 @@ jobs:
               await f.download_to_drive(dest)
               os.chmod(dest, 0o755)
               await u.message.reply_text(
-                  f"✅ رُفع `{doc.file_name}` → `{dest}`",
-                  parse_mode='Markdown'
-              )
+                  f"✅ رُفع `{doc.file_name}` → `{dest}`", parse_mode='Markdown')
 
-          # ── Callbacks ───────────────────────────────────
           @admin_only
           async def handle_callback(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               q = u.callback_query
@@ -508,18 +466,14 @@ jobs:
 
               if d == "status":
                   await q.message.reply_text(server_info(), parse_mode='Markdown')
-
               elif d == "files":
                   out = run_cmd("ls -lh /home/runner/ 2>&1")
                   await q.message.reply_text(f"📁 /home/runner:\n```\n{out}\n```", parse_mode='Markdown')
-
               elif d == "procs":
                   out = run_cmd("ps aux --sort=-%cpu | head -15")
                   await q.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
-
               elif d == "logs":
                   await q.message.reply_text("📜 اختر الـ log:", reply_markup=LOGS_KB)
-
               elif d.startswith("log_"):
                   log_map = {
                       'log_tunnel':   '/home/runner/tunnel.log',
@@ -534,15 +488,11 @@ jobs:
                   out  = run_cmd(f"tail -40 {path} 2>&1")
                   name = d.replace('log_', '')
                   await q.message.reply_text(
-                      f"📜 *{name}*:\n```\n{out}\n```",
-                      parse_mode='Markdown'
-                  )
-
+                      f"📜 *{name}*:\n```\n{out}\n```", parse_mode='Markdown')
               elif d == "restart_fb":
                   out = run_cmd(f"sudo systemctl restart nginx php{PHP_VER}-fpm 2>&1")
                   await q.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
                   await q.message.reply_text(f"FB Bot: {fb_status()}")
-
               elif d == "restart_tele":
                   await q.message.reply_text("🔄 جاري إعادة تشغيل tele_bot_v1.py...")
                   run_cmd("kill $(cat /home/runner/tele_bot.pid 2>/dev/null) 2>/dev/null || true")
@@ -553,12 +503,10 @@ jobs:
                   )
                   _t.sleep(3)
                   await q.message.reply_text(f"Tele Bot: {tele_bot_status()}")
-
               elif d == "backup_now":
                   await q.message.reply_text("💾 جاري النسخ الاحتياطي...")
                   out = run_cmd("bash /home/runner/do_backup.sh manual 2>&1")
                   await q.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
-
               elif d == "r2sync":
                   await q.message.reply_text("☁️ جاري مزامنة الملفات من R2...")
                   try:
@@ -570,54 +518,42 @@ jobs:
                       for page in pages:
                           for obj in page.get('Contents', []):
                               key = obj['Key']
-                              if key.endswith('/'):
-                                  continue
+                              if key.endswith('/'): continue
                               fname = posixpath.basename(key)
-                              if not fname or fname in ('.', '..'):
-                                  continue
+                              if not fname or fname in ('.', '..'): continue
                               local = os.path.join(dest, fname)
                               s3.download_file(bucket, key, local)
                               os.chmod(local, 0o755)
                               synced.append(f"✓ {fname}")
                       result = '\n'.join(synced) if synced else 'لا توجد ملفات'
                       await q.message.reply_text(
-                          f"✅ R2 Sync:\n```\n{result}\n```",
-                          parse_mode='Markdown'
-                      )
+                          f"✅ R2 Sync:\n```\n{result}\n```", parse_mode='Markdown')
                   except Exception as e:
                       await q.message.reply_text(f"❌ خطأ R2: `{e}`", parse_mode='Markdown')
-
               elif d == "shell":
                   await q.message.reply_text(
                       "⚡ أرسل أمر مباشر:\n`/run <أمر>`\n\nمثال:\n`/run df -h`\n`/run ps aux`",
-                      parse_mode='Markdown'
-                  )
-
+                      parse_mode='Markdown')
               elif d == "time":
                   total = SESSION_HOURS * 3600
                   pct   = min(100, int((time.time() - START_TS) / total * 100))
                   bar   = "█" * (pct // 10) + "░" * (10 - pct // 10)
                   await q.message.reply_text(
                       f"⏳ *الوقت*\n`{bar}` {pct}%\nمتبقي: `{remaining()}`",
-                      parse_mode='Markdown'
-                  )
+                      parse_mode='Markdown')
 
-          # ── Periodic jobs ───────────────────────────────
           async def expiry_check(ctx: ContextTypes.DEFAULT_TYPE):
               remain = SESSION_HOURS * 3600 - (time.time() - START_TS)
               if 840 <= remain <= 960:
                   await ctx.bot.send_message(
                       ADMIN_ID,
                       f"⚠️ *تحذير:* الجلسة تنتهي خلال 15 دقيقة!\nمتبقي: `{remaining()}`",
-                      parse_mode='Markdown'
-                  )
+                      parse_mode='Markdown')
               elif 0 < remain <= 60:
                   await ctx.bot.send_message(
                       ADMIN_ID,
-                      "🔴 *الجلسة على وشك الانتهاء!* — جاري نسخ احتياطي أخير...",
-                      parse_mode='Markdown'
-                  )
-                  # نسخ احتياطي نهائي تلقائي قبل الانتهاء
+                      "🔴 *الجلسة على وشك الانتهاء!* — نسخ احتياطي أخير جارٍ...",
+                      parse_mode='Markdown')
                   subprocess.Popen(
                       ['bash', '/home/runner/do_backup.sh', 'pre-shutdown'],
                       stdout=open('/home/runner/backup.log', 'a'),
@@ -625,19 +561,16 @@ jobs:
                   )
 
           async def auto_backup_job(ctx: ContextTypes.DEFAULT_TYPE):
-              """نسخ احتياطي تلقائي كل 5 دقائق"""
-              proc = subprocess.Popen(
+              subprocess.Popen(
                   ['bash', '/home/runner/do_backup.sh', 'auto'],
                   stdout=open('/home/runner/backup.log', 'a'),
                   stderr=subprocess.STDOUT
               )
-              # لا ننتظر — fire and forget
 
-          # ── Main ────────────────────────────────────────
           async def main():
               app = Application.builder().token(TOKEN).build()
 
-              handlers = [
+              for name, fn in [
                   ("start",      cmd_start),
                   ("status",     cmd_status),
                   ("files",      cmd_files),
@@ -646,18 +579,15 @@ jobs:
                   ("logs",       cmd_logs),
                   ("restart_fb", cmd_restart_fb),
                   ("backup",     cmd_backup),
-              ]
-              for name, fn in handlers:
+              ]:
                   app.add_handler(CommandHandler(name, fn))
 
               app.add_handler(CallbackQueryHandler(handle_callback))
               app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
 
-              # ── Jobs ──────────────────────────────────
               app.job_queue.run_repeating(expiry_check,    interval=60,  first=60)
               app.job_queue.run_repeating(auto_backup_job, interval=300, first=120)
 
-              # رسالة الإطلاق
               await app.bot.send_message(
                   ADMIN_ID,
                   f"🛡 *Sentinel VPS جاهز*\n{server_info()}\n\n"
@@ -737,17 +667,15 @@ jobs:
         run: |
           read HOST PORT < /tmp/conn.txt
 
-          # شغّل Telegram admin bot
           nohup python3 /home/runner/tg_admin_bot.py \
             > /home/runner/tg_admin.log 2>&1 &
           TG_PID=$!
           echo "Telegram admin bot PID: $TG_PID"
           sleep 5
 
-          # Heartbeat loop
           DURATION_S=$(( ${{ github.event.inputs.session_hours }} * 3600 ))
           ELAPSED=0
-          BACKUP_INTERVAL=300    # 5 دقائق
+          BACKUP_INTERVAL=300
           LAST_BACKUP=0
 
           while [ $ELAPSED -lt $DURATION_S ]; do
@@ -761,16 +689,16 @@ jobs:
             echo "[$(date '+%H:%M:%S')] ${REM_M}m left | Load:${LOAD} | RAM:${MEM} | $HOST:$PORT"
 
             # ── Backup كل 5 دقائق ──────────────────────
-            TIME_SINCE_BACKUP=$(( ELAPSED - LAST_BACKUP ))
-            if [ $TIME_SINCE_BACKUP -ge $BACKUP_INTERVAL ]; then
-              echo "[backup] triggering scheduled backup..."
+            TIME_SINCE=$(( ELAPSED - LAST_BACKUP ))
+            if [ $TIME_SINCE -ge $BACKUP_INTERVAL ]; then
+              echo "[backup] scheduled..."
               bash /home/runner/do_backup.sh heartbeat >> /home/runner/backup.log 2>&1 &
               LAST_BACKUP=$ELAPSED
             fi
 
             # ── Backup قبل الانتهاء بـ 5 دقائق ────────
             if [ $REM_S -le 300 ] && [ $REM_S -gt 240 ]; then
-              echo "[backup] pre-shutdown backup — $REM_M min remaining"
+              echo "[backup] pre-shutdown..."
               bash /home/runner/do_backup.sh pre-shutdown >> /home/runner/backup.log 2>&1
             fi
 
@@ -806,7 +734,7 @@ jobs:
             fi
           done
 
-          # ── نسخ احتياطي نهائي عند انتهاء الجلسة ─────
-          echo "[backup] final session-end backup..."
+          # ── نسخ احتياطي نهائي ─────────────────────────
+          echo "[backup] session-end final backup..."
           bash /home/runner/do_backup.sh session-end >> /home/runner/backup.log 2>&1
           echo "Session complete: $(date '+%Y-%m-%d %H:%M:%S UTC')"
