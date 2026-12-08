@@ -226,13 +226,31 @@ jobs:
           echo "Facebook bot launched"
 
       # ══════════════════════════════════════════
-      # 9 — سكريبت النسخ الاحتياطي
+      # 9 — AWS Credentials + سكريبت النسخ الاحتياطي
       # ══════════════════════════════════════════
-      - name: Write R2 Backup Script
+      - name: Write AWS Credentials & Backup Script
         env:
           CF_R2_ACCESS_KEY_ID:     ${{ secrets.CF_R2_ACCESS_KEY_ID }}
           CF_R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
         run: |
+          # ── كتابة credentials لكل user محتمل ─────────
+          for DIR in /home/runner/.aws /root/.aws; do
+            mkdir -p "$DIR"
+            cat > "$DIR/credentials" << EOF
+          [default]
+          aws_access_key_id = $CF_R2_ACCESS_KEY_ID
+          aws_secret_access_key = $CF_R2_SECRET_ACCESS_KEY
+          EOF
+            cat > "$DIR/config" << EOF
+          [default]
+          region = auto
+          EOF
+            chmod 600 "$DIR/credentials"
+          done
+
+          echo "✅ AWS credentials written to /home/runner/.aws and /root/.aws"
+
+          # ── سكريبت النسخ الاحتياطي ───────────────────
           cat > /home/runner/do_backup.sh << 'SHEOF'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -261,21 +279,25 @@ jobs:
 
           OK=0; FAIL=0
           for f in "${FILES[@]}"; do
-            [ ! -f "$SRC/$f" ] && { echo "  skip  $f"; continue; }
+            [ ! -f "$SRC/$f" ] && { echo "  skip  $f (not found)"; continue; }
             aws s3 cp "$SRC/$f" "s3://$BUCKET/$PREFIX/$f" \
               --endpoint-url "$ENDPOINT" --quiet \
               && { echo "  ✓  $f"; (( OK++ )); } \
-              || { echo "  ✗  $f"; (( FAIL++ )); }
+              || { echo "  ✗  $f (upload failed)"; (( FAIL++ )); }
           done
 
           echo "[backup] done — $OK ok, $FAIL fail — $TS"
           SHEOF
 
           chmod +x /home/runner/do_backup.sh
-          aws configure set aws_access_key_id     "$CF_R2_ACCESS_KEY_ID"
-          aws configure set aws_secret_access_key "$CF_R2_SECRET_ACCESS_KEY"
-          aws configure set region                auto
-          echo "Backup script ready"
+
+          # تحقق فوري أن credentials تشتغل
+          echo "Testing R2 connection..."
+          aws s3 ls s3://tasjil-backup/bot_backup/ \
+            --endpoint-url https://d7bb21fc070984ae347144abde8872a7.r2.cloudflarestorage.com \
+            --human-readable | head -5 \
+            && echo "✅ R2 connection OK" \
+            || echo "⚠️ R2 connection test failed"
 
       # ══════════════════════════════════════════
       # 10 — Telegram Admin Bot
@@ -309,7 +331,10 @@ jobs:
 
           def run_cmd(cmd: str) -> str:
               try:
-                  r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+                  r = subprocess.run(
+                      cmd, shell=True, capture_output=True,
+                      text=True, timeout=30
+                  )
                   out = (r.stdout + r.stderr).strip()
                   return out[:3800] if out else "(لا يوجد output)"
               except subprocess.TimeoutExpired:
@@ -318,7 +343,8 @@ jobs:
                   return f"خطأ: {e}"
 
           def svc(name) -> str:
-              r = subprocess.run(['systemctl', 'is-active', name], capture_output=True, text=True)
+              r = subprocess.run(['systemctl', 'is-active', name],
+                                 capture_output=True, text=True)
               return "🟢" if r.stdout.strip() == 'active' else "🔴"
 
           def fb_status() -> str:
@@ -409,7 +435,8 @@ jobs:
           async def cmd_files(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               path = ' '.join(ctx.args) if ctx.args else '/home/runner'
               out  = run_cmd(f"ls -lh {path} 2>&1")
-              await u.message.reply_text(f"📁 `{path}`:\n```\n{out}\n```", parse_mode='Markdown')
+              await u.message.reply_text(
+                  f"📁 `{path}`:\n```\n{out}\n```", parse_mode='Markdown')
 
           @admin_only
           async def cmd_get(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -429,7 +456,8 @@ jobs:
                   await u.message.reply_text("استخدام: /run <أمر>"); return
               cmd = ' '.join(ctx.args)
               out = run_cmd(cmd)
-              await u.message.reply_text(f"```\n$ {cmd}\n{out}\n```", parse_mode='Markdown')
+              await u.message.reply_text(
+                  f"```\n$ {cmd}\n{out}\n```", parse_mode='Markdown')
 
           @admin_only
           async def cmd_logs(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -468,7 +496,8 @@ jobs:
                   await q.message.reply_text(server_info(), parse_mode='Markdown')
               elif d == "files":
                   out = run_cmd("ls -lh /home/runner/ 2>&1")
-                  await q.message.reply_text(f"📁 /home/runner:\n```\n{out}\n```", parse_mode='Markdown')
+                  await q.message.reply_text(
+                      f"📁 /home/runner:\n```\n{out}\n```", parse_mode='Markdown')
               elif d == "procs":
                   out = run_cmd("ps aux --sort=-%cpu | head -15")
                   await q.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
