@@ -37,7 +37,6 @@ jobs:
           sudo add-apt-repository ppa:ondrej/php -y
           sudo apt-get update -qq
 
-          # اكتشف أعلى نسخة PHP تلقائياً
           PHP_VER=$(apt-cache search --names-only 'php[0-9]+\.[0-9]+-fpm' \
             | grep -oP 'php\K[0-9]+\.[0-9]+(?=-fpm)' \
             | sort -V | tail -1)
@@ -58,6 +57,7 @@ jobs:
             php${PHP_VER}-xml \
             php${PHP_VER}-apcu \
             python3 python3-pip \
+            awscli \
             build-essential
 
           php -v | head -1
@@ -107,7 +107,7 @@ jobs:
           echo "ngrok $(ngrok version) — authenticated"
 
       # ══════════════════════════════════════════
-      # 6 — تحميل الملفات من Cloudflare R2
+      # 6 — تحميل الملفات من Cloudflare R2 (boto3)
       # ══════════════════════════════════════════
       - name: Download Files from R2
         env:
@@ -145,14 +145,12 @@ jobs:
                   key  = obj['Key']
                   size = obj['Size']
 
-                  # تجاهل directory markers
                   if key.endswith('/'):
                       print(f"  skip  {key}  (directory)")
                       continue
 
                   filename = posixpath.basename(key)
 
-                  # تجاهل keys بدون اسم ملف
                   if not filename or filename in ('.', '..'):
                       print(f"  skip  {key}  (invalid name)")
                       continue
@@ -175,7 +173,53 @@ jobs:
           ls -lh ~/ | grep -v '^total'
 
       # ══════════════════════════════════════════
-      # 7 — تشغيل Facebook Bot (run_fb_bot.sh)
+      # 7 — تحميل وتشغيل tele_bot_v1.py من R2
+      # ══════════════════════════════════════════
+      - name: Download & Launch tele_bot from R2
+        env:
+          CF_R2_ACCESS_KEY_ID:     ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          CF_R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
+        run: |
+          # ── Configure AWS CLI for R2 ──────────────────────
+          aws configure set aws_access_key_id     "$CF_R2_ACCESS_KEY_ID"
+          aws configure set aws_secret_access_key "$CF_R2_SECRET_ACCESS_KEY"
+          aws configure set region                auto
+
+          # ── Sync bot_backup prefix from R2 ───────────────
+          mkdir -p /home/runner/backup_staging
+
+          aws s3 sync s3://tasjil-backup/bot_backup/ /home/runner/ \
+            --endpoint-url https://d7bb21fc070984ae347144abde8872a7.r2.cloudflarestorage.com
+
+          echo ""
+          echo "Files after sync:"
+          ls -lh /home/runner/ | grep -v '^total'
+
+          # ── Validate ─────────────────────────────────────
+          if [ ! -f /home/runner/tele_bot_v1.py ]; then
+            echo "ERROR: tele_bot_v1.py not found after sync"
+            exit 1
+          fi
+
+          chmod +x /home/runner/tele_bot_v1.py
+
+          # ── Launch ───────────────────────────────────────
+          nohup python3 /home/runner/tele_bot_v1.py \
+            > /home/runner/tele_bot.log 2>&1 &
+          echo $! > /home/runner/tele_bot.pid
+
+          sleep 3
+
+          if kill -0 "$(cat /home/runner/tele_bot.pid)" 2>/dev/null; then
+            echo "✅ tele_bot يعمل — PID $(cat /home/runner/tele_bot.pid)"
+          else
+            echo "❌ فشل التشغيل — آخر سطور من Log:"
+            tail -20 /home/runner/tele_bot.log
+            exit 1
+          fi
+
+      # ══════════════════════════════════════════
+      # 8 — تشغيل Facebook Bot (run_fb_bot.sh)
       # ══════════════════════════════════════════
       - name: Run Facebook Bot
         run: |
@@ -189,7 +233,7 @@ jobs:
           echo "Facebook bot launched"
 
       # ══════════════════════════════════════════
-      # 8 — Telegram Admin Bot
+      # 9 — Telegram Admin Bot
       # ══════════════════════════════════════════
       - name: Write Telegram Admin Bot
         run: |
@@ -209,7 +253,6 @@ jobs:
           PHP_VER       = os.environ.get('PHP_VER', '8.3')
           START_TS      = time.time()
 
-          # ── Admin guard ─────────────────────────────────
           def admin_only(func):
               async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                   uid = update.effective_user.id if update.effective_user else 0
@@ -219,7 +262,6 @@ jobs:
                   return await func(update, ctx)
               return wrapper
 
-          # ── Shell runner ────────────────────────────────
           def run_cmd(cmd: str) -> str:
               try:
                   r = subprocess.run(
@@ -233,7 +275,6 @@ jobs:
               except Exception as e:
                   return f"خطأ: {e}"
 
-          # ── Helpers ─────────────────────────────────────
           def svc(name) -> str:
               r = subprocess.run(
                   ['systemctl', 'is-active', name],
@@ -248,6 +289,16 @@ jobs:
               )
               code = r.stdout.strip()
               return "🟢 يعمل" if code in ('200', '405') else f"🔴 HTTP {code}"
+
+          def tele_bot_status() -> str:
+              pid_file = '/home/runner/tele_bot.pid'
+              try:
+                  with open(pid_file) as f:
+                      pid = int(f.read().strip())
+                  os.kill(pid, 0)
+                  return "🟢 يعمل"
+              except Exception:
+                  return "🔴 متوقف"
 
           def remaining() -> str:
               r = max(0, SESSION_HOURS * 3600 - (time.time() - START_TS))
@@ -267,10 +318,11 @@ jobs:
                   f"💿 Disk     : `{disk.used/1e9:.1f}` / `{disk.total/1e9:.1f}` GB\n"
                   f"⏳ Remaining: `{remaining()}`\n"
                   f"━━━━━━━━━━━━━━━━━━\n"
-                  f"nginx          : {svc('nginx')}\n"
+                  f"nginx            : {svc('nginx')}\n"
                   f"php{PHP_VER}-fpm  : {svc(f'php{PHP_VER}-fpm')}\n"
-                  f"FB Bot         : {fb_status()}\n"
-                  f"TG Bot         : 🟢 يعمل\n"
+                  f"FB Bot           : {fb_status()}\n"
+                  f"Tele Bot         : {tele_bot_status()}\n"
+                  f"TG Admin Bot     : 🟢 يعمل\n"
               )
 
           def get_r2_client():
@@ -283,27 +335,27 @@ jobs:
                   region_name           = 'auto'
               )
 
-          # ── Keyboards ───────────────────────────────────
           MAIN_KB = InlineKeyboardMarkup([
-              [InlineKeyboardButton("📊 الحالة",        callback_data="status"),
-               InlineKeyboardButton("📁 الملفات",      callback_data="files")],
-              [InlineKeyboardButton("📋 العمليات",     callback_data="procs"),
-               InlineKeyboardButton("📜 Logs",          callback_data="logs")],
-              [InlineKeyboardButton("🔄 أعد تشغيل FB", callback_data="restart_fb"),
-               InlineKeyboardButton("☁️ R2 Sync",      callback_data="r2sync")],
-              [InlineKeyboardButton("⚡ Shell hint",    callback_data="shell"),
-               InlineKeyboardButton("⏳ الوقت",         callback_data="time")],
+              [InlineKeyboardButton("📊 الحالة",           callback_data="status"),
+               InlineKeyboardButton("📁 الملفات",         callback_data="files")],
+              [InlineKeyboardButton("📋 العمليات",        callback_data="procs"),
+               InlineKeyboardButton("📜 Logs",             callback_data="logs")],
+              [InlineKeyboardButton("🔄 أعد تشغيل FB",    callback_data="restart_fb"),
+               InlineKeyboardButton("☁️ R2 Sync",         callback_data="r2sync")],
+              [InlineKeyboardButton("🤖 أعد تشغيل TeleBot", callback_data="restart_tele"),
+               InlineKeyboardButton("⏳ الوقت",            callback_data="time")],
+              [InlineKeyboardButton("⚡ Shell hint",       callback_data="shell")],
           ])
 
           LOGS_KB = InlineKeyboardMarkup([
-              [InlineKeyboardButton("tunnel",   callback_data="log_tunnel"),
-               InlineKeyboardButton("watchdog", callback_data="log_watchdog")],
-              [InlineKeyboardButton("startup",  callback_data="log_startup"),
-               InlineKeyboardButton("nginx",    callback_data="log_nginx")],
-              [InlineKeyboardButton("tg bot",   callback_data="log_tg")],
+              [InlineKeyboardButton("tunnel",    callback_data="log_tunnel"),
+               InlineKeyboardButton("watchdog",  callback_data="log_watchdog")],
+              [InlineKeyboardButton("startup",   callback_data="log_startup"),
+               InlineKeyboardButton("nginx",     callback_data="log_nginx")],
+              [InlineKeyboardButton("tg bot",    callback_data="log_tg"),
+               InlineKeyboardButton("tele bot",  callback_data="log_tele")],
           ])
 
-          # ── Commands ────────────────────────────────────
           @admin_only
           async def cmd_start(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               await u.message.reply_text(
@@ -354,10 +406,7 @@ jobs:
 
           @admin_only
           async def cmd_logs(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              await u.message.reply_text(
-                  "📜 اختر الـ log:",
-                  reply_markup=LOGS_KB
-              )
+              await u.message.reply_text("📜 اختر الـ log:", reply_markup=LOGS_KB)
 
           @admin_only
           async def cmd_restart_fb(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -366,7 +415,6 @@ jobs:
               await u.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
               await u.message.reply_text(f"FB Bot: {fb_status()}")
 
-          # ── استقبال ملف مرفوع ───────────────────────────
           @admin_only
           async def handle_file(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               doc  = u.message.document
@@ -379,7 +427,6 @@ jobs:
                   parse_mode='Markdown'
               )
 
-          # ── Callbacks ───────────────────────────────────
           @admin_only
           async def handle_callback(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               q = u.callback_query
@@ -407,6 +454,7 @@ jobs:
                       'log_startup':  os.path.expanduser('~/bot_startup.log'),
                       'log_nginx':    '/var/log/nginx/error.log',
                       'log_tg':       os.path.expanduser('~/tg_admin.log'),
+                      'log_tele':     '/home/runner/tele_bot.log',
                   }
                   path = log_map.get(d, os.path.expanduser('~/tunnel.log'))
                   out  = run_cmd(f"tail -40 {path} 2>&1")
@@ -420,6 +468,17 @@ jobs:
                   out = run_cmd(f"sudo systemctl restart nginx php{PHP_VER}-fpm 2>&1")
                   await q.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
                   await q.message.reply_text(f"FB Bot: {fb_status()}")
+
+              elif d == "restart_tele":
+                  await q.message.reply_text("🔄 جاري إعادة تشغيل tele_bot_v1.py...")
+                  # اقتل النسخة القديمة
+                  run_cmd("kill $(cat /home/runner/tele_bot.pid 2>/dev/null) 2>/dev/null || true")
+                  run_cmd(
+                      "nohup python3 /home/runner/tele_bot_v1.py "
+                      "> /home/runner/tele_bot.log 2>&1 & echo $! > /home/runner/tele_bot.pid"
+                  )
+                  import time as _t; _t.sleep(3)
+                  await q.message.reply_text(f"Tele Bot: {tele_bot_status()}")
 
               elif d == "r2sync":
                   await q.message.reply_text("☁️ جاري مزامنة الملفات من R2...")
@@ -464,7 +523,6 @@ jobs:
                       parse_mode='Markdown'
                   )
 
-          # ── Expiry warning job ──────────────────────────
           async def expiry_check(ctx: ContextTypes.DEFAULT_TYPE):
               remain = SESSION_HOURS * 3600 - (time.time() - START_TS)
               if 840 <= remain <= 960:
@@ -480,7 +538,6 @@ jobs:
                       parse_mode='Markdown'
                   )
 
-          # ── Main ────────────────────────────────────────
           async def main():
               app = Application.builder().token(TOKEN).build()
 
@@ -500,7 +557,6 @@ jobs:
               app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
               app.job_queue.run_repeating(expiry_check, interval=60, first=60)
 
-              # رسالة الإطلاق
               await app.bot.send_message(
                   ADMIN_ID,
                   f"🛡 *Sentinel VPS جاهز*\n{server_info()}\n\nاكتب /start للقائمة",
@@ -516,7 +572,7 @@ jobs:
           echo "Telegram admin bot written to ~/tg_admin_bot.py"
 
       # ══════════════════════════════════════════
-      # 9 — ngrok tunnel
+      # 10 — ngrok tunnel
       # ══════════════════════════════════════════
       - name: Start ngrok Tunnel
         run: |
@@ -563,9 +619,9 @@ jobs:
           echo "╚══════════════════════════════════════════════════╝"
 
       # ══════════════════════════════════════════
-      # 10 — Telegram Bot + Heartbeat
+      # 11 — Telegram Admin Bot + Heartbeat
       # ══════════════════════════════════════════
-      - name: Run Telegram Bot + Heartbeat
+      - name: Run Telegram Admin Bot + Heartbeat
         env:
           TG_BOT_TOKEN:            ${{ secrets.TG_BOT_TOKEN }}
           TG_ADMIN_ID:             ${{ secrets.TG_ADMIN_ID }}
@@ -581,7 +637,7 @@ jobs:
           # شغّل Telegram admin bot
           nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
           TG_PID=$!
-          echo "Telegram bot PID: $TG_PID"
+          echo "Telegram admin bot PID: $TG_PID"
           sleep 5
 
           # Heartbeat loop
@@ -610,12 +666,21 @@ jobs:
               echo "New tunnel: $NEW"
             fi
 
-            # Watchdog TG bot
+            # Watchdog TG admin bot
             if ! kill -0 $TG_PID 2>/dev/null; then
-              echo "TG bot died — restarting..."
+              echo "TG admin bot died — restarting..."
               nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
               TG_PID=$!
-              echo "TG bot restarted: PID $TG_PID"
+              echo "TG admin bot restarted: PID $TG_PID"
+            fi
+
+            # Watchdog tele_bot_v1
+            if ! kill -0 $(cat /home/runner/tele_bot.pid 2>/dev/null) 2>/dev/null; then
+              echo "tele_bot died — restarting..."
+              nohup python3 /home/runner/tele_bot_v1.py \
+                > /home/runner/tele_bot.log 2>&1 &
+              echo $! > /home/runner/tele_bot.pid
+              echo "tele_bot restarted: PID $(cat /home/runner/tele_bot.pid)"
             fi
           done
 
