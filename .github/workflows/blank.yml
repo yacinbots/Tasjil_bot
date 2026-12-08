@@ -184,7 +184,6 @@ jobs:
 
           chmod +x "$BOT"
 
-          # Python يقرأ env_tele_bot.json مباشرة — لا export لا xargs
           nohup python3 - << 'PYEOF' > /home/runner/tele_bot.log 2>&1 &
           import json, os, runpy
 
@@ -233,20 +232,37 @@ jobs:
           CF_R2_ACCESS_KEY_ID:     ${{ secrets.CF_R2_ACCESS_KEY_ID }}
           CF_R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
         run: |
-          # ── كتابة credentials لكل user محتمل ─────────
-          for DIR in /home/runner/.aws /root/.aws; do
-            mkdir -p "$DIR"
-            cat > "$DIR/credentials" << EOF
+          # ── credentials لـ runner ─────────────────────
+          mkdir -p /home/runner/.aws
+
+          cat > /home/runner/.aws/credentials << EOF
           [default]
           aws_access_key_id = $CF_R2_ACCESS_KEY_ID
           aws_secret_access_key = $CF_R2_SECRET_ACCESS_KEY
           EOF
-            cat > "$DIR/config" << EOF
+
+          cat > /home/runner/.aws/config << EOF
           [default]
           region = auto
           EOF
-            chmod 600 "$DIR/credentials"
-          done
+
+          chmod 600 /home/runner/.aws/credentials
+
+          # ── credentials لـ root عبر sudo ─────────────
+          sudo mkdir -p /root/.aws
+
+          sudo tee /root/.aws/credentials > /dev/null << EOF
+          [default]
+          aws_access_key_id = $CF_R2_ACCESS_KEY_ID
+          aws_secret_access_key = $CF_R2_SECRET_ACCESS_KEY
+          EOF
+
+          sudo tee /root/.aws/config > /dev/null << EOF
+          [default]
+          region = auto
+          EOF
+
+          sudo chmod 600 /root/.aws/credentials
 
           echo "✅ AWS credentials written to /home/runner/.aws and /root/.aws"
 
@@ -291,7 +307,7 @@ jobs:
 
           chmod +x /home/runner/do_backup.sh
 
-          # تحقق فوري أن credentials تشتغل
+          # ── تحقق من R2 ───────────────────────────────
           echo "Testing R2 connection..."
           aws s3 ls s3://tasjil-backup/bot_backup/ \
             --endpoint-url https://d7bb21fc070984ae347144abde8872a7.r2.cloudflarestorage.com \
@@ -444,7 +460,8 @@ jobs:
                   await u.message.reply_text("استخدام: /get <مسار الملف>"); return
               path = ctx.args[0]
               if not os.path.exists(path):
-                  await u.message.reply_text(f"❌ غير موجود: `{path}`", parse_mode='Markdown'); return
+                  await u.message.reply_text(
+                      f"❌ غير موجود: `{path}`", parse_mode='Markdown'); return
               if os.path.getsize(path) > 50 * 1024 * 1024:
                   await u.message.reply_text("❌ الملف أكبر من 50MB"); return
               with open(path, 'rb') as f:
@@ -558,7 +575,8 @@ jobs:
                       await q.message.reply_text(
                           f"✅ R2 Sync:\n```\n{result}\n```", parse_mode='Markdown')
                   except Exception as e:
-                      await q.message.reply_text(f"❌ خطأ R2: `{e}`", parse_mode='Markdown')
+                      await q.message.reply_text(
+                          f"❌ خطأ R2: `{e}`", parse_mode='Markdown')
               elif d == "shell":
                   await q.message.reply_text(
                       "⚡ أرسل أمر مباشر:\n`/run <أمر>`\n\nمثال:\n`/run df -h`\n`/run ps aux`",
