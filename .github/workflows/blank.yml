@@ -269,7 +269,6 @@ jobs:
           # ── سكريبت النسخ الاحتياطي ───────────────────
           cat > /home/runner/do_backup.sh << 'SHEOF'
           #!/usr/bin/env bash
-          set -euo pipefail
 
           ENDPOINT="https://d7bb21fc070984ae347144abde8872a7.r2.cloudflarestorage.com"
           BUCKET="tasjil-backup"
@@ -295,11 +294,18 @@ jobs:
 
           OK=0; FAIL=0
           for f in "${FILES[@]}"; do
-            [ ! -f "$SRC/$f" ] && { echo "  skip  $f (not found)"; continue; }
-            aws s3 cp "$SRC/$f" "s3://$BUCKET/$PREFIX/$f" \
-              --endpoint-url "$ENDPOINT" --quiet \
-              && { echo "  ✓  $f"; (( OK++ )); } \
-              || { echo "  ✗  $f (upload failed)"; (( FAIL++ )); }
+            if [ ! -f "$SRC/$f" ]; then
+              echo "  skip  $f (not found)"
+              continue
+            fi
+            if aws s3 cp "$SRC/$f" "s3://$BUCKET/$PREFIX/$f" \
+              --endpoint-url "$ENDPOINT" 2>/dev/null; then
+              echo "  ✓  $f"
+              (( OK++ )) || true
+            else
+              echo "  ✗  $f (upload failed)"
+              (( FAIL++ )) || true
+            fi
           done
 
           echo "[backup] done — $OK ok, $FAIL fail — $TS"
