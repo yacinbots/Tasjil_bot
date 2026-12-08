@@ -33,22 +33,17 @@ jobs:
           PHP_VER=$(apt-cache search --names-only 'php[0-9]+\.[0-9]+-fpm' \
             | grep -oP 'php\K[0-9]+\.[0-9]+(?=-fpm)' \
             | sort -V | tail -1)
-          echo "PHP version detected: $PHP_VER"
           echo "PHP_VER=$PHP_VER" >> $GITHUB_ENV
           sudo apt-get install -y -qq \
             curl wget git vim nano htop \
             openssh-server tmux screen \
             net-tools jq unzip sqlite3 \
             nginx \
-            php${PHP_VER} \
-            php${PHP_VER}-fpm \
-            php${PHP_VER}-sqlite3 \
-            php${PHP_VER}-curl \
-            php${PHP_VER}-mbstring \
-            php${PHP_VER}-xml \
+            php${PHP_VER} php${PHP_VER}-fpm \
+            php${PHP_VER}-sqlite3 php${PHP_VER}-curl \
+            php${PHP_VER}-mbstring php${PHP_VER}-xml \
             php${PHP_VER}-apcu \
-            python3 python3-pip \
-            build-essential
+            python3 python3-pip build-essential
           php -v | head -1
 
       - name: Install Python Packages
@@ -66,7 +61,6 @@ jobs:
           PubkeyAuthentication yes
           EOF
           sudo systemctl restart ssh
-          echo "SSH: $(sudo systemctl is-active ssh)"
 
       - name: Install & Auth ngrok
         env:
@@ -76,11 +70,8 @@ jobs:
             | sudo tee /etc/apt/trusted.gpg.d/ngrok.asc >/dev/null
           echo "deb https://ngrok-agent.s3.amazonaws.com buster main" \
             | sudo tee /etc/apt/sources.list.d/ngrok.list
-          sudo apt-get update -qq
-          sudo apt-get install -y ngrok
-          [ -z "$NGROK_AUTH_TOKEN" ] && { echo "ERROR: NGROK_AUTH_TOKEN missing"; exit 1; }
+          sudo apt-get update -qq && sudo apt-get install -y ngrok
           ngrok config add-authtoken "$NGROK_AUTH_TOKEN"
-          echo "ngrok $(ngrok version) — authenticated"
 
       - name: Restore from R2
         env:
@@ -92,98 +83,104 @@ jobs:
           aws configure set aws_access_key_id     "$CF_R2_ACCESS_KEY_ID"
           aws configure set aws_secret_access_key "$CF_R2_SECRET_ACCESS_KEY"
           aws configure set region auto
-          echo "📦 تحميل الملفات من R2..."
-          aws s3 sync s3://${CF_R2_BUCKET}/bot_backup/ ~/  \
+          mkdir -p /home/runner /home/runner/backup_staging
+          aws s3 sync s3://${CF_R2_BUCKET}/bot_backup/ /home/runner/ \
             --endpoint-url "$CF_R2_ENDPOINT"
-          echo "الملفات:"
-          ls -lh ~/
-          chmod +x ~/r2_backup.sh        2>/dev/null || true
-          chmod +x ~/tele_bot_v1.py      2>/dev/null || true
-          chmod +x ~/vps_manager_bot.py  2>/dev/null || true
-          chmod +x ~/watchdog_bot.sh     2>/dev/null || true
-          chmod +x ~/run_fb_bot.sh       2>/dev/null || true
+          chmod +x /home/runner/r2_backup.sh        2>/dev/null || true
+          chmod +x /home/runner/tele_bot_v1.py      2>/dev/null || true
+          chmod +x /home/runner/vps_manager_bot.py  2>/dev/null || true
+          chmod +x /home/runner/run_fb_bot.sh       2>/dev/null || true
+          echo "✅ الملفات:"
+          ls -lh /home/runner/
 
       - name: Run Facebook Bot
         run: |
-          if [ ! -f ~/run_fb_bot.sh ]; then
-            echo "ERROR: run_fb_bot.sh not found"; exit 1
-          fi
           export PHP_VER=${{ env.PHP_VER }}
-          bash ~/run_fb_bot.sh
-          echo "Facebook bot launched"
+          bash /home/runner/run_fb_bot.sh
 
       - name: Launch Telegram Bots
         run: |
-          # تشغيل tele_bot
-          nohup python3 ~/tele_bot_v1.py > ~/tele_bot.log 2>&1 &
-          echo $! > ~/tele_bot.pid
-          sleep 5
-          if kill -0 $(cat ~/tele_bot.pid) 2>/dev/null; then
-            echo "✅ tele_bot يعمل PID=$(cat ~/tele_bot.pid)"
-          else
-            echo "❌ tele_bot فشل:"
-            cat ~/tele_bot.log
-            exit 1
-          fi
+          mkdir -p /home/runner/backup_staging
 
-          # تشغيل vps_manager_bot
-          nohup python3 ~/vps_manager_bot.py > ~/vps_manager.log 2>&1 &
-          echo $! > ~/vps_manager.pid
+          nohup python3 /home/runner/tele_bot_v1.py \
+            > /home/runner/tele_bot.log 2>&1 &
+          echo $! > /home/runner/tele_bot.pid
           sleep 5
-          if kill -0 $(cat ~/vps_manager.pid) 2>/dev/null; then
-            echo "✅ vps_manager يعمل PID=$(cat ~/vps_manager.pid)"
-          else
-            echo "❌ vps_manager فشل:"
-            cat ~/vps_manager.log
-          fi
+          kill -0 $(cat /home/runner/tele_bot.pid) 2>/dev/null \
+            && echo "✅ tele_bot يعمل PID=$(cat /home/runner/tele_bot.pid)" \
+            || { echo "❌ tele_bot فشل:"; cat /home/runner/tele_bot.log; exit 1; }
+
+          nohup python3 /home/runner/vps_manager_bot.py \
+            > /home/runner/vps_manager.log 2>&1 &
+          echo $! > /home/runner/vps_manager.pid
+          sleep 5
+          kill -0 $(cat /home/runner/vps_manager.pid) 2>/dev/null \
+            && echo "✅ vps_manager يعمل PID=$(cat /home/runner/vps_manager.pid)" \
+            || { echo "❌ vps_manager فشل:"; cat /home/runner/vps_manager.log; }
 
       - name: Start ngrok Tunnel
         run: |
-          nohup ngrok tcp 22 --log=stdout > ~/tunnel.log 2>&1 &
+          nohup ngrok tcp 22 --log=stdout > /home/runner/tunnel.log 2>&1 &
           sleep 6
           TUNNEL=$(curl -s http://localhost:4040/api/tunnels \
-            | python3 -c "import sys,json; print(json.load(sys.stdin)['tunnels'][0]['public_url'])" \
+            | python3 -c "import sys,json; \
+              print(json.load(sys.stdin)['tunnels'][0]['public_url'])" \
             2>/dev/null || echo "pending")
+          HOST=$(echo $TUNNEL | sed 's|tcp://||' | cut -d: -f1)
+          PORT=$(echo $TUNNEL | sed 's|tcp://||' | cut -d: -f2)
+          echo "HOST=$HOST" >> $GITHUB_ENV
+          echo "PORT=$PORT" >> $GITHUB_ENV
           echo "🔗 SSH: $TUNNEL"
-          # إرسال الـ tunnel للأدمن
-          BOT_TOKEN=$(python3 -c "import json; d=json.load(open('${HOME}/env_tele_bot.json')); print(d['telegram']['bot_token'])" 2>/dev/null || echo "")
+          echo "$HOST $PORT" > /tmp/conn.txt
+          BOT_TOKEN=$(python3 -c "import json; \
+            d=json.load(open('/home/runner/env_tele_bot.json')); \
+            print(d['telegram']['bot_token'])" 2>/dev/null || echo "")
           if [ -n "$BOT_TOKEN" ]; then
             curl -s "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
               -d "chat_id=8499896271" \
-              -d "text=🟢 جلسة جديدة نشطة%0A🔗 SSH: ${TUNNEL}%0A⏳ المدة: ${{ github.event.inputs.session_hours }}h" \
+              -d "text=🟢 جلسة جديدة%0A🔗 ssh root@${HOST} -p ${PORT}%0A🔑 VPS@Sentinel2024!%0A⏳ ${{ github.event.inputs.session_hours }}h" \
               > /dev/null || true
           fi
 
       - name: Keep Alive + Watchdog + Auto Backup
         run: |
+          read HOST PORT < /tmp/conn.txt
           DURATION=$(( ${{ github.event.inputs.session_hours }} * 3600 ))
           END_TIME=$(( $(date +%s) + DURATION ))
           LAST_BACKUP=$(date +%s)
-          echo "⏳ الجلسة تعمل لـ ${{ github.event.inputs.session_hours }} ساعات"
 
           while [ $(date +%s) -lt $END_TIME ]; do
             NOW=$(date +%s)
 
-            # watchdog — tele_bot
-            if [ -f ~/tele_bot.pid ] && ! kill -0 $(cat ~/tele_bot.pid) 2>/dev/null; then
+            # watchdog tele_bot
+            if [ -f /home/runner/tele_bot.pid ] && \
+               ! kill -0 $(cat /home/runner/tele_bot.pid) 2>/dev/null; then
               echo "$(date) [watchdog] tele_bot مات — إعادة تشغيل"
-              nohup python3 ~/tele_bot_v1.py > ~/tele_bot.log 2>&1 &
-              echo $! > ~/tele_bot.pid
+              nohup python3 /home/runner/tele_bot_v1.py \
+                > /home/runner/tele_bot.log 2>&1 &
+              echo $! > /home/runner/tele_bot.pid
             fi
 
-            # watchdog — vps_manager
-            if [ -f ~/vps_manager.pid ] && ! kill -0 $(cat ~/vps_manager.pid) 2>/dev/null; then
+            # watchdog vps_manager
+            if [ -f /home/runner/vps_manager.pid ] && \
+               ! kill -0 $(cat /home/runner/vps_manager.pid) 2>/dev/null; then
               echo "$(date) [watchdog] vps_manager مات — إعادة تشغيل"
-              nohup python3 ~/vps_manager_bot.py > ~/vps_manager.log 2>&1 &
-              echo $! > ~/vps_manager.pid
+              nohup python3 /home/runner/vps_manager_bot.py \
+                > /home/runner/vps_manager.log 2>&1 &
+              echo $! > /home/runner/vps_manager.pid
             fi
 
             # نسخة احتياطية كل 30 دقيقة
             if [ $(( NOW - LAST_BACKUP )) -ge 1800 ]; then
-              bash ~/r2_backup.sh backup >> ~/r2_backup.log 2>&1
+              bash /home/runner/r2_backup.sh backup >> /home/runner/r2_backup.log 2>&1
               LAST_BACKUP=$NOW
             fi
 
-            sleep 30
+            REMAINING=$(( END_TIME - NOW ))
+            echo "[$(date '+%H:%M:%S')] $(( REMAINING/60 ))m left | \
+              Load:$(cat /proc/loadavg | cut -d' ' -f1-3) | \
+              RAM:$(free -h | awk '/^Mem:/{print $3"/"$2}') | \
+              ${HOST}:${PORT}"
+            sleep 60
           done
           echo "✅ انتهت الجلسة"
