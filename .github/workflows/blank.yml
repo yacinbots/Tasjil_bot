@@ -130,7 +130,7 @@ jobs:
           )
 
           bucket = os.environ['CF_R2_BUCKET']
-          dest   = os.path.expanduser('~')
+          dest   = '/home/runner'
 
           print(f"Bucket : {bucket}")
           print(f"Dest   : {dest}")
@@ -169,52 +169,45 @@ jobs:
           PYEOF
 
           echo ""
-          echo "Files in ~/:"
-          ls -lh ~/ | grep -v '^total'
-
-      # ══════════════════════════════════════════
-      # 7 — تحميل وتشغيل tele_bot_v1.py من R2
-      # ══════════════════════════════════════════
-      - name: Download & Launch tele_bot from R2
-        env:
-          CF_R2_ACCESS_KEY_ID:     ${{ secrets.CF_R2_ACCESS_KEY_ID }}
-          CF_R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
-        run: |
-          # ── Configure AWS CLI for R2 ──────────────────────
-          aws configure set aws_access_key_id     "$CF_R2_ACCESS_KEY_ID"
-          aws configure set aws_secret_access_key "$CF_R2_SECRET_ACCESS_KEY"
-          aws configure set region                auto
-
-          # ── Sync bot_backup prefix from R2 ───────────────
-          mkdir -p /home/runner/backup_staging
-
-          aws s3 sync s3://tasjil-backup/bot_backup/ /home/runner/ \
-            --endpoint-url https://d7bb21fc070984ae347144abde8872a7.r2.cloudflarestorage.com
-
-          echo ""
-          echo "Files after sync:"
+          echo "Files in /home/runner/:"
           ls -lh /home/runner/ | grep -v '^total'
 
-          # ── Validate ─────────────────────────────────────
-          if [ ! -f /home/runner/tele_bot_v1.py ]; then
-            echo "ERROR: tele_bot_v1.py not found after sync"
+      # ══════════════════════════════════════════
+      # 7 — تشغيل tele_bot_v1.py (موجود من step 6)
+      # ══════════════════════════════════════════
+      - name: Launch tele_bot_v1
+        run: |
+          BOT=/home/runner/tele_bot_v1.py
+
+          if [ ! -f "$BOT" ]; then
+            echo "ERROR: tele_bot_v1.py not found — aborting"
+            ls -lh /home/runner/
             exit 1
           fi
 
-          chmod +x /home/runner/tele_bot_v1.py
+          chmod +x "$BOT"
 
-          # ── Launch ───────────────────────────────────────
-          nohup python3 /home/runner/tele_bot_v1.py \
-            > /home/runner/tele_bot.log 2>&1 &
+          # اقرأ env من env_tele_bot.json إن وُجد
+          if [ -f /home/runner/env_tele_bot.json ]; then
+            echo "Loading env from env_tele_bot.json"
+            export $(python3 -c "
+          import json, sys
+          d = json.load(open('/home/runner/env_tele_bot.json'))
+          for k,v in d.items():
+              print(f'{k}={v}')
+          " | xargs)
+          fi
+
+          nohup python3 "$BOT" > /home/runner/tele_bot.log 2>&1 &
           echo $! > /home/runner/tele_bot.pid
 
-          sleep 3
+          sleep 4
 
           if kill -0 "$(cat /home/runner/tele_bot.pid)" 2>/dev/null; then
-            echo "✅ tele_bot يعمل — PID $(cat /home/runner/tele_bot.pid)"
+            echo "✅ tele_bot_v1 يعمل — PID $(cat /home/runner/tele_bot.pid)"
           else
-            echo "❌ فشل التشغيل — آخر سطور من Log:"
-            tail -20 /home/runner/tele_bot.log
+            echo "❌ فشل التشغيل — Log:"
+            tail -30 /home/runner/tele_bot.log
             exit 1
           fi
 
@@ -223,21 +216,87 @@ jobs:
       # ══════════════════════════════════════════
       - name: Run Facebook Bot
         run: |
-          if [ ! -f ~/run_fb_bot.sh ]; then
-            echo "ERROR: run_fb_bot.sh not found in ~/"; exit 1
+          if [ ! -f /home/runner/run_fb_bot.sh ]; then
+            echo "ERROR: run_fb_bot.sh not found"; exit 1
           fi
 
-          chmod +x ~/run_fb_bot.sh
+          chmod +x /home/runner/run_fb_bot.sh
           export PHP_VER=${{ env.PHP_VER }}
-          bash ~/run_fb_bot.sh
+          bash /home/runner/run_fb_bot.sh
           echo "Facebook bot launched"
 
       # ══════════════════════════════════════════
-      # 9 — Telegram Admin Bot
+      # 9 — كتابة سكريبت النسخ الاحتياطي
+      # ══════════════════════════════════════════
+      - name: Write R2 Backup Script
+        env:
+          CF_R2_ACCESS_KEY_ID:     ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          CF_R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
+        run: |
+          cat > /home/runner/do_backup.sh << 'SHEOF'
+          #!/usr/bin/env bash
+          # ── do_backup.sh — رفع ملفات /home/runner إلى R2 ──
+          set -euo pipefail
+
+          ENDPOINT="https://d7bb21fc070984ae347144abde8872a7.r2.cloudflarestorage.com"
+          BUCKET="tasjil-backup"
+          PREFIX="bot_backup"
+          SRC="/home/runner"
+
+          LABEL="${1:-auto}"
+          TS=$(date '+%Y-%m-%d_%H-%M-%S')
+
+          echo "[backup] $LABEL — $TS"
+
+          # الملفات المستهدفة فقط (لا نرفع logs أو pid أو مجلدات)
+          FILES=(
+            tele_bot_v1.py
+            vps_manager_bot.py
+            run_fb_bot.sh
+            bot_config.json
+            bot_data.json
+            env_tele_bot.json
+            r2_credentials.json
+            vps_manager_config.json
+            watchdog_bot.sh
+            r2_backup.sh
+          )
+
+          OK=0
+          FAIL=0
+
+          for f in "${FILES[@]}"; do
+            SRC_FILE="$SRC/$f"
+            if [ ! -f "$SRC_FILE" ]; then
+              echo "  skip  $f (not found)"
+              continue
+            fi
+            aws s3 cp "$SRC_FILE" \
+              "s3://$BUCKET/$PREFIX/$f" \
+              --endpoint-url "$ENDPOINT" \
+              --quiet \
+              && { echo "  ✓  $f"; (( OK++ )); } \
+              || { echo "  ✗  $f (upload failed)"; (( FAIL++ )); }
+          done
+
+          echo "[backup] done — $OK uploaded, $FAIL failed — $TS"
+          SHEOF
+
+          chmod +x /home/runner/do_backup.sh
+
+          # اضبط credentials لـ aws cli
+          aws configure set aws_access_key_id     "$CF_R2_ACCESS_KEY_ID"
+          aws configure set aws_secret_access_key "$CF_R2_SECRET_ACCESS_KEY"
+          aws configure set region                auto
+
+          echo "Backup script ready"
+
+      # ══════════════════════════════════════════
+      # 10 — Telegram Admin Bot
       # ══════════════════════════════════════════
       - name: Write Telegram Admin Bot
         run: |
-          cat > ~/tg_admin_bot.py << 'PYEOF'
+          cat > /home/runner/tg_admin_bot.py << 'PYEOF'
           import os, asyncio, subprocess, time, posixpath
           import psutil, boto3
           from botocore.client import Config
@@ -253,6 +312,7 @@ jobs:
           PHP_VER       = os.environ.get('PHP_VER', '8.3')
           START_TS      = time.time()
 
+          # ── Admin guard ─────────────────────────────────
           def admin_only(func):
               async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                   uid = update.effective_user.id if update.effective_user else 0
@@ -262,19 +322,21 @@ jobs:
                   return await func(update, ctx)
               return wrapper
 
+          # ── Shell runner ────────────────────────────────
           def run_cmd(cmd: str) -> str:
               try:
                   r = subprocess.run(
                       cmd, shell=True, capture_output=True,
-                      text=True, timeout=20
+                      text=True, timeout=30
                   )
                   out = (r.stdout + r.stderr).strip()
                   return out[:3800] if out else "(لا يوجد output)"
               except subprocess.TimeoutExpired:
-                  return "⏱ Timeout (20s)"
+                  return "⏱ Timeout (30s)"
               except Exception as e:
                   return f"خطأ: {e}"
 
+          # ── Helpers ─────────────────────────────────────
           def svc(name) -> str:
               r = subprocess.run(
                   ['systemctl', 'is-active', name],
@@ -291,9 +353,8 @@ jobs:
               return "🟢 يعمل" if code in ('200', '405') else f"🔴 HTTP {code}"
 
           def tele_bot_status() -> str:
-              pid_file = '/home/runner/tele_bot.pid'
               try:
-                  with open(pid_file) as f:
+                  with open('/home/runner/tele_bot.pid') as f:
                       pid = int(f.read().strip())
                   os.kill(pid, 0)
                   return "🟢 يعمل"
@@ -328,23 +389,25 @@ jobs:
           def get_r2_client():
               return boto3.client(
                   's3',
-                  endpoint_url          = os.environ.get('CF_R2_ENDPOINT', ''),
+                  endpoint_url          = 'https://d7bb21fc070984ae347144abde8872a7.r2.cloudflarestorage.com',
                   aws_access_key_id     = os.environ.get('CF_R2_ACCESS_KEY_ID', ''),
                   aws_secret_access_key = os.environ.get('CF_R2_SECRET_ACCESS_KEY', ''),
                   config                = Config(signature_version='s3v4'),
                   region_name           = 'auto'
               )
 
+          # ── Keyboards ───────────────────────────────────
           MAIN_KB = InlineKeyboardMarkup([
-              [InlineKeyboardButton("📊 الحالة",           callback_data="status"),
-               InlineKeyboardButton("📁 الملفات",         callback_data="files")],
-              [InlineKeyboardButton("📋 العمليات",        callback_data="procs"),
-               InlineKeyboardButton("📜 Logs",             callback_data="logs")],
-              [InlineKeyboardButton("🔄 أعد تشغيل FB",    callback_data="restart_fb"),
-               InlineKeyboardButton("☁️ R2 Sync",         callback_data="r2sync")],
-              [InlineKeyboardButton("🤖 أعد تشغيل TeleBot", callback_data="restart_tele"),
-               InlineKeyboardButton("⏳ الوقت",            callback_data="time")],
-              [InlineKeyboardButton("⚡ Shell hint",       callback_data="shell")],
+              [InlineKeyboardButton("📊 الحالة",              callback_data="status"),
+               InlineKeyboardButton("📁 الملفات",            callback_data="files")],
+              [InlineKeyboardButton("📋 العمليات",           callback_data="procs"),
+               InlineKeyboardButton("📜 Logs",                callback_data="logs")],
+              [InlineKeyboardButton("🔄 أعد تشغيل FB",       callback_data="restart_fb"),
+               InlineKeyboardButton("☁️ R2 Sync",            callback_data="r2sync")],
+              [InlineKeyboardButton("🤖 أعد تشغيل TeleBot",  callback_data="restart_tele"),
+               InlineKeyboardButton("💾 نسخ احتياطي الآن",   callback_data="backup_now")],
+              [InlineKeyboardButton("⚡ Shell hint",          callback_data="shell"),
+               InlineKeyboardButton("⏳ الوقت",              callback_data="time")],
           ])
 
           LOGS_KB = InlineKeyboardMarkup([
@@ -354,8 +417,10 @@ jobs:
                InlineKeyboardButton("nginx",     callback_data="log_nginx")],
               [InlineKeyboardButton("tg bot",    callback_data="log_tg"),
                InlineKeyboardButton("tele bot",  callback_data="log_tele")],
+              [InlineKeyboardButton("backup",    callback_data="log_backup")],
           ])
 
+          # ── Commands ────────────────────────────────────
           @admin_only
           async def cmd_start(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               await u.message.reply_text(
@@ -370,7 +435,7 @@ jobs:
 
           @admin_only
           async def cmd_files(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
-              path = ' '.join(ctx.args) if ctx.args else '~'
+              path = ' '.join(ctx.args) if ctx.args else '/home/runner'
               out  = run_cmd(f"ls -lh {path} 2>&1")
               await u.message.reply_text(
                   f"📁 `{path}`:\n```\n{out}\n```",
@@ -416,9 +481,16 @@ jobs:
               await u.message.reply_text(f"FB Bot: {fb_status()}")
 
           @admin_only
+          async def cmd_backup(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
+              await u.message.reply_text("💾 جاري النسخ الاحتياطي...")
+              out = run_cmd("bash /home/runner/do_backup.sh manual 2>&1")
+              await u.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
+
+          # ── استقبال ملف مرفوع ───────────────────────────
+          @admin_only
           async def handle_file(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               doc  = u.message.document
-              dest = os.path.expanduser(f"~/{doc.file_name}")
+              dest = f"/home/runner/{doc.file_name}"
               f    = await doc.get_file()
               await f.download_to_drive(dest)
               os.chmod(dest, 0o755)
@@ -427,6 +499,7 @@ jobs:
                   parse_mode='Markdown'
               )
 
+          # ── Callbacks ───────────────────────────────────
           @admin_only
           async def handle_callback(u: Update, ctx: ContextTypes.DEFAULT_TYPE):
               q = u.callback_query
@@ -437,8 +510,8 @@ jobs:
                   await q.message.reply_text(server_info(), parse_mode='Markdown')
 
               elif d == "files":
-                  out = run_cmd("ls -lh ~ 2>&1")
-                  await q.message.reply_text(f"📁 Home:\n```\n{out}\n```", parse_mode='Markdown')
+                  out = run_cmd("ls -lh /home/runner/ 2>&1")
+                  await q.message.reply_text(f"📁 /home/runner:\n```\n{out}\n```", parse_mode='Markdown')
 
               elif d == "procs":
                   out = run_cmd("ps aux --sort=-%cpu | head -15")
@@ -449,14 +522,15 @@ jobs:
 
               elif d.startswith("log_"):
                   log_map = {
-                      'log_tunnel':   os.path.expanduser('~/tunnel.log'),
-                      'log_watchdog': os.path.expanduser('~/watchdog.log'),
-                      'log_startup':  os.path.expanduser('~/bot_startup.log'),
+                      'log_tunnel':   '/home/runner/tunnel.log',
+                      'log_watchdog': '/home/runner/watchdog.log',
+                      'log_startup':  '/home/runner/bot_startup.log',
                       'log_nginx':    '/var/log/nginx/error.log',
-                      'log_tg':       os.path.expanduser('~/tg_admin.log'),
+                      'log_tg':       '/home/runner/tg_admin.log',
                       'log_tele':     '/home/runner/tele_bot.log',
+                      'log_backup':   '/home/runner/backup.log',
                   }
-                  path = log_map.get(d, os.path.expanduser('~/tunnel.log'))
+                  path = log_map.get(d, '/home/runner/tele_bot.log')
                   out  = run_cmd(f"tail -40 {path} 2>&1")
                   name = d.replace('log_', '')
                   await q.message.reply_text(
@@ -471,21 +545,26 @@ jobs:
 
               elif d == "restart_tele":
                   await q.message.reply_text("🔄 جاري إعادة تشغيل tele_bot_v1.py...")
-                  # اقتل النسخة القديمة
                   run_cmd("kill $(cat /home/runner/tele_bot.pid 2>/dev/null) 2>/dev/null || true")
+                  import time as _t; _t.sleep(2)
                   run_cmd(
                       "nohup python3 /home/runner/tele_bot_v1.py "
                       "> /home/runner/tele_bot.log 2>&1 & echo $! > /home/runner/tele_bot.pid"
                   )
-                  import time as _t; _t.sleep(3)
+                  _t.sleep(3)
                   await q.message.reply_text(f"Tele Bot: {tele_bot_status()}")
+
+              elif d == "backup_now":
+                  await q.message.reply_text("💾 جاري النسخ الاحتياطي...")
+                  out = run_cmd("bash /home/runner/do_backup.sh manual 2>&1")
+                  await q.message.reply_text(f"```\n{out}\n```", parse_mode='Markdown')
 
               elif d == "r2sync":
                   await q.message.reply_text("☁️ جاري مزامنة الملفات من R2...")
                   try:
                       s3     = get_r2_client()
-                      bucket = os.environ.get('CF_R2_BUCKET', '')
-                      dest   = os.path.expanduser('~')
+                      bucket = 'tasjil-backup'
+                      dest   = '/home/runner'
                       pages  = s3.get_paginator('list_objects_v2').paginate(Bucket=bucket)
                       synced = []
                       for page in pages:
@@ -523,6 +602,7 @@ jobs:
                       parse_mode='Markdown'
                   )
 
+          # ── Periodic jobs ───────────────────────────────
           async def expiry_check(ctx: ContextTypes.DEFAULT_TYPE):
               remain = SESSION_HOURS * 3600 - (time.time() - START_TS)
               if 840 <= remain <= 960:
@@ -534,10 +614,26 @@ jobs:
               elif 0 < remain <= 60:
                   await ctx.bot.send_message(
                       ADMIN_ID,
-                      "🔴 *الجلسة على وشك الانتهاء!*",
+                      "🔴 *الجلسة على وشك الانتهاء!* — جاري نسخ احتياطي أخير...",
                       parse_mode='Markdown'
                   )
+                  # نسخ احتياطي نهائي تلقائي قبل الانتهاء
+                  subprocess.Popen(
+                      ['bash', '/home/runner/do_backup.sh', 'pre-shutdown'],
+                      stdout=open('/home/runner/backup.log', 'a'),
+                      stderr=subprocess.STDOUT
+                  )
 
+          async def auto_backup_job(ctx: ContextTypes.DEFAULT_TYPE):
+              """نسخ احتياطي تلقائي كل 5 دقائق"""
+              proc = subprocess.Popen(
+                  ['bash', '/home/runner/do_backup.sh', 'auto'],
+                  stdout=open('/home/runner/backup.log', 'a'),
+                  stderr=subprocess.STDOUT
+              )
+              # لا ننتظر — fire and forget
+
+          # ── Main ────────────────────────────────────────
           async def main():
               app = Application.builder().token(TOKEN).build()
 
@@ -549,17 +645,24 @@ jobs:
                   ("run",        cmd_run),
                   ("logs",       cmd_logs),
                   ("restart_fb", cmd_restart_fb),
+                  ("backup",     cmd_backup),
               ]
               for name, fn in handlers:
                   app.add_handler(CommandHandler(name, fn))
 
               app.add_handler(CallbackQueryHandler(handle_callback))
               app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
-              app.job_queue.run_repeating(expiry_check, interval=60, first=60)
 
+              # ── Jobs ──────────────────────────────────
+              app.job_queue.run_repeating(expiry_check,    interval=60,  first=60)
+              app.job_queue.run_repeating(auto_backup_job, interval=300, first=120)
+
+              # رسالة الإطلاق
               await app.bot.send_message(
                   ADMIN_ID,
-                  f"🛡 *Sentinel VPS جاهز*\n{server_info()}\n\nاكتب /start للقائمة",
+                  f"🛡 *Sentinel VPS جاهز*\n{server_info()}\n\n"
+                  f"💾 نسخ احتياطي تلقائي كل 5 دقائق\n"
+                  f"اكتب /start للقائمة",
                   parse_mode='Markdown'
               )
 
@@ -569,15 +672,15 @@ jobs:
               asyncio.run(main())
           PYEOF
 
-          echo "Telegram admin bot written to ~/tg_admin_bot.py"
+          echo "Telegram admin bot written to /home/runner/tg_admin_bot.py"
 
       # ══════════════════════════════════════════
-      # 10 — ngrok tunnel
+      # 11 — ngrok tunnel
       # ══════════════════════════════════════════
       - name: Start ngrok Tunnel
         run: |
           nohup ngrok tcp 22 \
-            --log=/tmp/ngrok.log \
+            --log=/home/runner/tunnel.log \
             --log-format=json \
             --log-level=info \
             > /tmp/ngrok_stdout.log 2>&1 &
@@ -619,7 +722,7 @@ jobs:
           echo "╚══════════════════════════════════════════════════╝"
 
       # ══════════════════════════════════════════
-      # 11 — Telegram Admin Bot + Heartbeat
+      # 12 — Telegram Admin Bot + Heartbeat
       # ══════════════════════════════════════════
       - name: Run Telegram Admin Bot + Heartbeat
         env:
@@ -635,29 +738,47 @@ jobs:
           read HOST PORT < /tmp/conn.txt
 
           # شغّل Telegram admin bot
-          nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
+          nohup python3 /home/runner/tg_admin_bot.py \
+            > /home/runner/tg_admin.log 2>&1 &
           TG_PID=$!
           echo "Telegram admin bot PID: $TG_PID"
           sleep 5
 
           # Heartbeat loop
-          DURATION_S=$(( SESSION_HOURS * 3600 ))
+          DURATION_S=$(( ${{ github.event.inputs.session_hours }} * 3600 ))
           ELAPSED=0
+          BACKUP_INTERVAL=300    # 5 دقائق
+          LAST_BACKUP=0
 
           while [ $ELAPSED -lt $DURATION_S ]; do
             sleep 60
             ELAPSED=$(( ELAPSED + 60 ))
-            REM_M=$(( (DURATION_S - ELAPSED) / 60 ))
+            REM_S=$(( DURATION_S - ELAPSED ))
+            REM_M=$(( REM_S / 60 ))
             LOAD=$(uptime | awk -F'load average:' '{print $2}' | xargs)
             MEM=$(free -h | awk '/^Mem:/{printf "%s/%s", $3, $2}')
 
             echo "[$(date '+%H:%M:%S')] ${REM_M}m left | Load:${LOAD} | RAM:${MEM} | $HOST:$PORT"
 
-            # Watchdog ngrok
+            # ── Backup كل 5 دقائق ──────────────────────
+            TIME_SINCE_BACKUP=$(( ELAPSED - LAST_BACKUP ))
+            if [ $TIME_SINCE_BACKUP -ge $BACKUP_INTERVAL ]; then
+              echo "[backup] triggering scheduled backup..."
+              bash /home/runner/do_backup.sh heartbeat >> /home/runner/backup.log 2>&1 &
+              LAST_BACKUP=$ELAPSED
+            fi
+
+            # ── Backup قبل الانتهاء بـ 5 دقائق ────────
+            if [ $REM_S -le 300 ] && [ $REM_S -gt 240 ]; then
+              echo "[backup] pre-shutdown backup — $REM_M min remaining"
+              bash /home/runner/do_backup.sh pre-shutdown >> /home/runner/backup.log 2>&1
+            fi
+
+            # ── Watchdog ngrok ──────────────────────────
             if ! kill -0 $(cat /tmp/ngrok.pid 2>/dev/null) 2>/dev/null; then
               echo "ngrok died — restarting..."
               nohup ngrok tcp 22 \
-                --log=/tmp/ngrok.log --log-format=json \
+                --log=/home/runner/tunnel.log --log-format=json \
                 > /tmp/ngrok_stdout.log 2>&1 &
               echo $! > /tmp/ngrok.pid
               sleep 8
@@ -666,15 +787,16 @@ jobs:
               echo "New tunnel: $NEW"
             fi
 
-            # Watchdog TG admin bot
+            # ── Watchdog TG admin bot ───────────────────
             if ! kill -0 $TG_PID 2>/dev/null; then
               echo "TG admin bot died — restarting..."
-              nohup python3 ~/tg_admin_bot.py > ~/tg_admin.log 2>&1 &
+              nohup python3 /home/runner/tg_admin_bot.py \
+                > /home/runner/tg_admin.log 2>&1 &
               TG_PID=$!
               echo "TG admin bot restarted: PID $TG_PID"
             fi
 
-            # Watchdog tele_bot_v1
+            # ── Watchdog tele_bot_v1 ────────────────────
             if ! kill -0 $(cat /home/runner/tele_bot.pid 2>/dev/null) 2>/dev/null; then
               echo "tele_bot died — restarting..."
               nohup python3 /home/runner/tele_bot_v1.py \
@@ -684,4 +806,7 @@ jobs:
             fi
           done
 
+          # ── نسخ احتياطي نهائي عند انتهاء الجلسة ─────
+          echo "[backup] final session-end backup..."
+          bash /home/runner/do_backup.sh session-end >> /home/runner/backup.log 2>&1
           echo "Session complete: $(date '+%Y-%m-%d %H:%M:%S UTC')"
